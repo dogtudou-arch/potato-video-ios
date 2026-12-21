@@ -82,6 +82,8 @@ struct HomeView: View {
                         }
                         .buttonStyle(.plain)
 
+                        InboxButton()
+
                         if store.showingResults {
                             resultsSection
                         } else if !store.history.isEmpty {
@@ -203,6 +205,68 @@ struct HomeView: View {
     private func runSearch() {
         searchFocused = false
         store.search(store.query)
+    }
+}
+
+private struct InboxButton: View {
+    @AppStorage(InboxEntry.key) private var saved = Data()
+    @State private var opened = false
+
+    var body: some View {
+        let list = InboxEntry.items(saved)
+        let unread = list.filter { !$0.read }
+        Button { opened = true } label: {
+            HStack(spacing: 10) {
+                Image(systemName: unread.isEmpty ? "bell" : "bell.badge.fill")
+                    .foregroundStyle(unread.isEmpty ? Theme.muted : Theme.coral)
+                Text(unread.first?.title ?? "消息与更新").font(.subheadline.weight(.semibold)).lineLimit(1)
+                Spacer()
+                if !unread.isEmpty {
+                    Text("\(unread.count)").font(.caption.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 3).background(Theme.coral, in: Capsule())
+                }
+                Image(systemName: "chevron.right").font(.caption)
+            }
+            .foregroundStyle(Theme.ink).padding(.horizontal, 15).frame(minHeight: 46)
+            .background(.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
+        }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $opened) {
+            NavigationStack {
+                List {
+                    if list.isEmpty { Text("暂无消息").foregroundStyle(.secondary) }
+                    ForEach(list) { item in
+                        NavigationLink {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 18) {
+                                    Text(verbatim: item.title).font(.title2.bold())
+                                    Text(verbatim: item.body).textSelection(.enabled)
+                                    if let url = item.downloadURL, let version = item.version {
+                                        Link("下载 IPA · \(version)", destination: url).buttonStyle(.borderedProminent)
+                                        Text("下载后需要签名安装，也可以继续使用当前版本。")
+                                            .font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                            }
+                            .navigationTitle(item.version == nil ? "公告" : "版本更新")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .onAppear { InboxEntry.markRead(item.id) }
+                        } label: {
+                            HStack {
+                                if !item.read { Circle().fill(Theme.coral).frame(width: 8, height: 8) }
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(verbatim: item.title).font(.headline)
+                                    Text(verbatim: item.body).lineLimit(2).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                            }.padding(.vertical, 5)
+                        }
+                    }
+                }
+                .navigationTitle("消息与更新")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { opened = false } } }
+                .refreshable { _ = await DeviceManagement.shared.canUse(force: true) }
+            }
+        }
     }
 }
 
