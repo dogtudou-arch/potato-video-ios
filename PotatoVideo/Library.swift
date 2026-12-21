@@ -441,6 +441,6 @@ struct DownloadList: View {
             Button("移除", role: .destructive) { downloads.remove(item) }
             Button("返回", role: .cancel) {}
         } message: { item in Text(item.video.title + " · " + item.episode.name + ((item.copies ?? []).isEmpty ? "" : "（含全部副本）")) }
-        .fullScreenCover(item: $playing) { row in PlayerScreen(video: row.video, episode: row.episode, offlineOnly: true) }
+        .fullScreenCover(item: $playing) { row in PlayerScreen(video: row.video, episode: row.episode, download: row) }
     }
 }

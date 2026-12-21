@@ -11,6 +11,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Check offline playback recovery
+        run: |
+          swiftc PotatoVideo/OfflinePlaybackRecovery.swift Tests/OfflinePlaybackRecoveryTests.swift -o "$RUNNER_TEMP/check-playback"
+          "$RUNNER_TEMP/check-playback"
+
       - name: Build iPhone app without a distribution signature
         run: |
           set -euo pipefail

@@ -20,7 +20,7 @@ private struct VideoSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Surface, context: Context) {
-        view.playerLayer.player = player
+        if view.playerLayer.player !== player { view.playerLayer.player = player }
     }
 }
 
@@ -49,12 +49,13 @@ private struct OrientationIcon: Shape {
 struct PlayerScreen: View {
     let video: Video
     let episode: Episode
-    var offlineOnly = false
+    var download: SavedEpisode?
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
-    // Only the current playback session keeps an explicit orientation.
-    @State private var manualLandscape: Bool?
+    @State private var rotateInPlace = false
+    @State private var orientationTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controlsVisible = true
     @State private var playing = true
     @State private var currentTime = 0.0
@@ -64,7 +65,13 @@ struct PlayerScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var seeking = false
     @State private var seekHint: String?
-    @State private var waitingAfterSeek = false
+    @State private var localURL: URL?
+    @State private var pendingTarget: Double?
+    @State private var seekTask: Task<Void, Never>?
+    @State private var recovery = OfflinePlaybackRecovery()
+    @State private var recoveryFailed = false
+    @State private var showSpinner = false
+    @State private var lastQuality = 0
     @State private var gestureKind: GestureKind = .none
     @State private var gestureLevel = 0.0
     @State private var startLevel = 0.0
@@ -77,16 +84,14 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geometry in
-            // Rotate the whole stage if the window stays fixed (rotation lock or iPad split view).
-            // Derive the transform from actual bounds so UIKit rotation never rotates the video twice.
             let windowLandscape = geometry.size.width > geometry.size.height
-            let landscape = manualLandscape ?? windowLandscape
-            let rotated = landscape != windowLandscape
-            let stage = rotated ? CGSize(width: geometry.size.height, height: geometry.size.width) : geometry.size
+            let landscape = windowLandscape != rotateInPlace
+            let stage = rotateInPlace ? CGSize(width: geometry.size.height, height: geometry.size.width) : geometry.size
             ZStack {
                 Color.black.ignoresSafeArea()
                 VideoSurface(player: player)
                     .frame(width: stage.width, height: stage.height)
+                    .ignoresSafeArea()
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(perform: toggleControls)
@@ -108,7 +113,7 @@ struct PlayerScreen: View {
                         .padding(.vertical, 14)
                         .background(.black.opacity(0.55), in: Capsule())
                         .allowsHitTesting(false)
-                } else if waitingAfterSeek && isBuffering {
+                } else if showSpinner && !seeking {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
@@ -128,19 +133,35 @@ struct PlayerScreen: View {
                 }
             }
             .frame(width: stage.width, height: stage.height)
-            .rotationEffect(.degrees(rotated ? (landscape ? 90 : -90) : 0))
-            .frame(width: geometry.size.width, height: geometry.size.height)
+            .rotationEffect(.degrees(rotateInPlace ? (landscape ? 90 : -90) : 0), anchor: .center)
+            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+            .onChange(of: windowLandscape) { _ in
+                orientationTask?.cancel()
+                orientationTask = nil
+                rotateInPlace = false
+            }
         }
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .task { await start() }
         .onDisappear(perform: stop)
-        .onChange(of: scenePhase) { phase in if phase != .active { rememberPosition() } }
+        .onChange(of: scenePhase) { phase in
+            recovery.suspend()
+            if phase != .active { rememberPosition() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
+            guard localURL != nil, let code = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  code == AVAudioSession.InterruptionType.began.rawValue else { return }
+            pausePlayback()
+        }
+        .alert("本地播放停住了", isPresented: $recoveryFailed) {
+            Button("从这里重试") { retryLocal(advance: 0) }
+            Button("向后跳 15 秒") { retryLocal(advance: 15) }
+            Button("返回", role: .cancel) { dismiss() }
+        } message: {
+            Text("已保留下载文件和播放位置。可以重试，或跳过这一段继续看。")
+        }
         .onReceive(ticker) { _ in tick() }
-    }
-
-    private var isBuffering: Bool {
-        player?.timeControlStatus == .waitingToPlayAtSpecifiedRate
     }
 
     private var topCurtain: some View {
@@ -169,15 +190,16 @@ struct PlayerScreen: View {
     private func bottomCurtain(landscape: Bool) -> some View {
         VStack(spacing: 4) {
             Slider(value: Binding(
-                get: { duration > 0 ? currentTime / duration : 0 },
+                get: { duration > 0 ? min(1, max(0, currentTime / duration)) : 0 },
                 set: { value in
                     currentTime = value * duration
-                    seeking = true
                 }
             ), in: 0...1, onEditingChanged: { editing in
-                if !editing, let player {
-                    player.seek(to: CMTime(seconds: currentTime, preferredTimescale: 600))
-                    seeking = false
+                seeking = editing
+                if editing {
+                    hideTask?.cancel()
+                } else {
+                    seek(to: currentTime)
                     scheduleHide()
                 }
             })
@@ -186,8 +208,15 @@ struct PlayerScreen: View {
             HStack(spacing: 10) {
                 Button {
                     guard let player else { return }
-                    if playing { player.pause() } else { player.play() }
-                    playing.toggle()
+                    if playing {
+                        pausePlayback()
+                    } else {
+                        playing = true
+                        recovery = OfflinePlaybackRecovery()
+                        if duration > 0 && currentTime >= duration - 0.15 {
+                            seek(to: 0)
+                        } else if pendingTarget == nil { resume(player) }
+                    }
                     scheduleHide()
                 } label: {
                     Image(systemName: playing ? "pause.fill" : "play.fill")
@@ -198,8 +227,7 @@ struct PlayerScreen: View {
                     .lineLimit(1).minimumScaleFactor(0.72)
                 Spacer(minLength: 0)
                 Button {
-                    manualLandscape = !landscape
-                    requestOrientation(landscape ? .portrait : .landscape)
+                    toggleOrientation(landscape: landscape)
                     scheduleHide()
                 } label: {
                     OrientationIcon(collapse: landscape)
@@ -208,6 +236,7 @@ struct PlayerScreen: View {
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(orientationTask != nil)
                 .accessibilityLabel(landscape ? "切换到竖屏" : "切换到横屏")
             }
             .foregroundStyle(.white)
@@ -279,16 +308,131 @@ struct PlayerScreen: View {
     private func seekBy(_ seconds: Double) {
         guard let player else { return }
         let limit = duration > 0 ? duration : Double.greatestFiniteMagnitude
-        let target = min(limit, max(0, player.currentTime().seconds + seconds))
+        let target = min(limit, max(0, (pendingTarget ?? player.currentTime().seconds) + seconds))
         guard target.isFinite else { return }
-        waitingAfterSeek = true
         seekHint = seconds > 0 ? "+15s" : "−15s"
-        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
-        currentTime = target
+        seek(to: target)
         hintTask?.cancel()
         hintTask = Task {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             if !Task.isCancelled { seekHint = nil }
+        }
+    }
+
+    private func pausePlayback() {
+        playing = false
+        player?.pause()
+        showSpinner = false
+        recovery.suspend()
+    }
+
+    private func resume(_ player: AVPlayer) {
+        guard playing, pendingTarget == nil else { return }
+        if localURL != nil, player.currentItem?.status == .readyToPlay {
+            player.playImmediately(atRate: 1)
+        } else {
+            player.play()
+        }
+    }
+
+    private func cancelSeek() {
+        seekTask?.cancel()
+        seekTask = nil
+        player?.currentItem?.cancelPendingSeeks()
+        pendingTarget = nil
+    }
+
+    private func seek(to target: Double, recovering: Bool = false) {
+        guard let player, let item = player.currentItem, target.isFinite else { return }
+        cancelSeek()
+        if !recovering { recovery = OfflinePlaybackRecovery() }
+        let local = localURL != nil
+        if local { player.pause() }
+        pendingTarget = target
+        currentTime = target
+        seekTask = Task { @MainActor in
+            // A downloaded HLS package needs its timeline before the first seek.
+            // Coalesce quick swipes and ignore completions from superseded items.
+            if local {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                while !Task.isCancelled && item.status == .unknown && player.status != .failed {
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                }
+            }
+            guard !Task.isCancelled, self.player === player, player.currentItem === item else { return }
+            let destination = CMTime(seconds: target, preferredTimescale: 600)
+            let ok: Bool
+            if local {
+                // On a retry allow a preceding keyframe instead of demanding
+                // the same sample that stalled. Never silently skip a segment.
+                let before = CMTime(seconds: recovering ? 4 : 0.5, preferredTimescale: 600)
+                ok = await player.seek(to: destination, toleranceBefore: before,
+                                       toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
+            } else {
+                ok = await player.seek(to: destination)
+            }
+            guard !Task.isCancelled, self.player === player, player.currentItem === item else { return }
+            if !ok && local { return } // The watchdog still owns the requested position.
+            pendingTarget = nil
+            if playing { resume(player) }
+        }
+    }
+
+    private func openLocal(_ url: URL, at position: Double, recovering: Bool = false) {
+        guard url.isFileURL else { return }
+        cancelSeek()
+        let volume = player?.volume ?? 1
+        player?.pause()
+        let restrictions = AVAssetReferenceRestrictions.defaultPolicy.union(.forbidLocalReferenceToRemote)
+        let asset = AVURLAsset(url: url, options: [
+            AVURLAssetReferenceRestrictionsKey: NSNumber(value: restrictions.rawValue),
+            AVURLAssetAllowsCellularAccessKey: false
+        ])
+        let item = AVPlayerItem(asset: asset)
+        let replacement = AVPlayer(playerItem: item)
+        replacement.volume = volume
+        localURL = url
+        player = replacement
+        currentTime = position
+        showSpinner = recovering
+        if position > 0 {
+            seek(to: position, recovering: recovering)
+        } else {
+            resume(replacement)
+        }
+    }
+
+    private func retryLocal(advance: Double) {
+        guard let localURL else { return }
+        let target = currentTime + advance
+        recovery = OfflinePlaybackRecovery()
+        playing = true
+        openLocal(localURL, at: duration > 0 ? min(target, max(0, duration - 1)) : target, recovering: true)
+        scheduleHide()
+    }
+
+    private func checkLocalPlayback(_ player: AVPlayer, seconds: Double) {
+        guard let localURL, playing, !seeking, scenePhase == .active, !recoveryFailed else {
+            recovery.suspend()
+            return
+        }
+        let failed = player.status == .failed || player.currentItem?.status == .failed
+        if !failed, pendingTarget == nil, duration > 0, seconds.isFinite, seconds >= duration - 0.15 {
+            if player.timeControlStatus == .paused { pausePlayback() }
+            return
+        }
+        let action = recovery.observe(now: ProcessInfo.processInfo.systemUptime,
+                                      position: pendingTarget == nil && seconds.isFinite ? seconds : nil,
+                                      failed: failed)
+        switch action {
+        case .none: break
+        case .resume: resume(player)
+        case .reopen:
+            openLocal(localURL, at: pendingTarget ?? currentTime, recovering: true)
+        case .stop:
+            pausePlayback()
+            cancelSeek()
+            recoveryFailed = true
         }
     }
 
@@ -313,29 +457,30 @@ struct PlayerScreen: View {
         lastManagementPoll = Date()
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        let local = OfflineLibrary.shared.file(for: video, episode)
-        if offlineOnly && local == nil {
-            OfflineLibrary.shared.fileError = "本机文件已失效，未切换到在线播放。"
-            dismiss()
-            return
-        }
-        let item = AVPlayerItem(url: local ?? episode.url)
-        let player = AVPlayer(playerItem: item)
-        self.player = player
         let offset = LocalLibrary.shared.offset(video, episode)
-        if offset > 0 {
-            _ = await player.seek(to: CMTime(seconds: offset, preferredTimescale: 600))
-            guard !Task.isCancelled, self.player === player else { return }
-        }
-        player.play()
         playing = true
+        if let download {
+            guard let url = download.file else {
+                OfflineLibrary.shared.fileError = "本机文件已失效，未切换到在线播放。"
+                dismiss()
+                return
+            }
+            openLocal(url, at: offset)
+        } else if let url = OfflineLibrary.shared.file(for: video, episode) {
+            openLocal(url, at: offset)
+        } else {
+            let stream = AVPlayer(url: episode.url)
+            player = stream
+            if offset > 0 { seek(to: offset) } else { stream.play() }
+        }
         controlsVisible = true
         scheduleHide()
-        if manualLandscape == nil { requestOrientation(.landscape) }
+        if !rotateInPlace && orientationTask == nil { requestOrientation(.landscape) }
     }
 
     private func rememberPosition() {
-        guard didPlay, !seeking, let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
+        guard didPlay, !seeking, pendingTarget == nil, !recoveryFailed,
+              let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
         lastSaved = Date()
         LocalLibrary.shared.save(video, episode, seconds, duration)
     }
@@ -346,6 +491,9 @@ struct PlayerScreen: View {
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         hideTask?.cancel()
         hintTask?.cancel()
+        orientationTask?.cancel()
+        orientationTask = nil
+        cancelSeek()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -369,24 +517,42 @@ struct PlayerScreen: View {
             return
         }
         guard let player else { return }
-        if !seeking {
-            let seconds = player.currentTime().seconds
-            if seconds.isFinite { currentTime = seconds }
-        }
+        let seconds = player.currentTime().seconds
+        if !seeking, pendingTarget == nil, seconds.isFinite, !recoveryFailed { currentTime = seconds }
         let length = player.currentItem?.duration.seconds ?? 0
-        if length.isFinite && length > 0 { duration = length }
-        if player.timeControlStatus == .playing {
+        if length.isFinite && length > 0 && length != duration { duration = length }
+        showSpinner = playing && (pendingTarget != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        if localURL != nil { checkLocalPlayback(player, seconds: seconds) }
+        guard self.player === player else { return }
+        if player.timeControlStatus == .playing && pendingTarget == nil {
             didPlay = true
             if Date().timeIntervalSince(lastSaved) > 10 { rememberPosition() }
         }
-        if waitingAfterSeek && player.timeControlStatus == .playing {
-            waitingAfterSeek = false
-        }
         let pixels = Int(min(player.currentItem?.presentationSize.width ?? 0,
                              player.currentItem?.presentationSize.height ?? 0))
-        if pixels > 0 {
+        if pixels > 0 && pixels != lastQuality {
+            lastQuality = pixels
             UserDefaults.standard.set("\(pixels)P", forKey: "quality_" + video.id)
         }
+    }
+
+    private func toggleOrientation(landscape: Bool) {
+        guard orientationTask == nil else { return }
+        if rotateInPlace {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) { rotateInPlace = false }
+            return
+        }
+
+        // UIKit animates the window around its centre. Do not also transform
+        // the video while that rotation is starting. A bounds change cancels
+        // the fallback, so it only runs if the window stayed locked.
+        orientationTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            orientationTask = nil
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.32)) { rotateInPlace = true }
+        }
+        requestOrientation(landscape ? .portrait : .landscape)
     }
 
     private func requestOrientation(_ orientation: UIInterfaceOrientationMask) {

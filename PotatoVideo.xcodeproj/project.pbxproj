@@ -6,6 +6,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000000000000000000011 /* OfflinePlaybackRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* OfflinePlaybackRecovery.swift */; };
 		A10000000000000000000001 /* PotatoVideoApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000001 /* PotatoVideoApp.swift */; };
 		A10000000000000000000002 /* VideoService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000002 /* VideoService.swift */; };
 		A10000000000000000000003 /* VideoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000003 /* VideoStore.swift */; };
@@ -17,6 +18,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000000000000000000011 /* OfflinePlaybackRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflinePlaybackRecovery.swift; sourceTree = "<group>"; };
 		A20000000000000000000001 /* PotatoVideoApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PotatoVideoApp.swift; sourceTree = "<group>"; };
 		A20000000000000000000002 /* VideoService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoService.swift; sourceTree = "<group>"; };
 		A20000000000000000000003 /* VideoStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoStore.swift; sourceTree = "<group>"; };
@@ -57,6 +59,7 @@
 				A20000000000000000000010 /* Library.swift */,
 				A20000000000000000000004 /* ContentView.swift */,
 				A20000000000000000000005 /* PlayerScreen.swift */,
+				A20000000000000000000011 /* OfflinePlaybackRecovery.swift */,
 				A20000000000000000000006 /* Assets.xcassets */,
 				A20000000000000000000007 /* Info.plist */,
 			);
@@ -131,6 +134,7 @@
 				A10000000000000000000010 /* Library.swift in Sources */,
 				A10000000000000000000004 /* ContentView.swift in Sources */,
 				A10000000000000000000005 /* PlayerScreen.swift in Sources */,
+				A10000000000000000000011 /* OfflinePlaybackRecovery.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
