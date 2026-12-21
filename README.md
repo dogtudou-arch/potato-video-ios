@@ -11,3 +11,5 @@
 将本目录作为 GitHub 仓库根目录提交。每次推送会在 GitHub 的 macOS 机器上运行 `.github/workflows/build-ipa.yml`，编译 iPhone 设备版并上传 `PotatoVideo-unsigned-ipa` 构建产物。下载该 ZIP，解压后得到 `PotatoVideo-unsigned.ipa`。此 IPA 未签名，需由 iLoader 在导入时完成签名；苹果签名的有效期与应用内部的 36500 天限制无关。
 
 当前 Windows 电脑上没有 Xcode，因此本地无法编译或验证 IPA。首次推送后应以 Actions 的构建结果为准。
+
+1.6.0 的铃铛打开「消息与更新」。在「推送与更新」查看当前版本、手动检查更新或展开公告，在「与开发者对话」收发文字。更新可选，界面不展示设备号。

@@ -182,6 +182,13 @@ enum DeveloperAPI {
 actor DeviceManagement {
     static let shared = DeviceManagement()
     private let endpoint = URL(string: "https://rui.tail735079.ts.net/potato/api/check")!
+    private var inboxRevision = 0
+    func refreshInbox() async -> Bool {
+        let previous = inboxRevision
+        _ = await canUse(force: true)
+        return inboxRevision != previous
+    }
+
     private var lastCheck: Date?
     private var inFlight: Task<Bool, Never>?
     private var allowed = !UserDefaults.standard.bool(forKey: "management_disabled")
@@ -233,6 +240,7 @@ actor DeviceManagement {
             if let messages = result["notices"] as? [[String: Any]],
                let encoded = try? JSONSerialization.data(withJSONObject: messages) {
                 await InboxEntry.receive(encoded)
+                inboxRevision += 1
                 if confirmDelivery && result["ack_required"] as? Bool == true {
                     return await refresh(confirmDelivery: false)
                 }
