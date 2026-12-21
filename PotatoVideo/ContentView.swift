@@ -37,20 +37,19 @@ struct HomeView: View {
                 FrostedBackground()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        HStack(spacing: 10) {
-                            Image("Dog")
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 48, height: 50)
-                                .frame(width: 60, height: 60)
-                                .background(.white.opacity(0.7))
-                                .clipShape(Circle())
-                            Text("土豆视频")
-                                .font(.system(size: 27, weight: .bold))
-                                .foregroundStyle(Theme.ink)
+                        HStack(spacing: 4) {
+                            InboxButton { searchFocused = false; inboxOpen = true }
+                            Spacer(minLength: 0)
+                            HStack(spacing: 8) {
+                                Image("Dog").resizable().scaledToFit()
+                                    .frame(width: 43, height: 45).frame(width: 52, height: 52)
+                                    .background(.white.opacity(0.7)).clipShape(Circle())
+                                Text("土豆视频").font(.system(size: 27, weight: .bold))
+                                    .lineLimit(1).minimumScaleFactor(0.65).foregroundStyle(Theme.ink)
+                            }
+                            Spacer(minLength: 0)
+                            SettingsLink()
                         }
-                        .frame(maxWidth: .infinity)
-                        .overlay(alignment: .trailing) { InboxButton { searchFocused = false; inboxOpen = true } }
                         .padding(.top, 16)
 
                         HStack(spacing: 10) {
@@ -73,16 +72,6 @@ struct HomeView: View {
                                 .frame(width: 82, height: 54)
                                 .background(Theme.coral, in: RoundedRectangle(cornerRadius: 15))
                         }
-
-                        NavigationLink(destination: FavoritesView()) {
-                            Text("我的收藏")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 54)
-                                .background(Theme.teal, in: RoundedRectangle(cornerRadius: 15))
-                        }
-                        .buttonStyle(.plain)
 
                         if store.showingResults {
                             resultsSection
@@ -213,6 +202,88 @@ struct HomeView: View {
     }
 }
 
+private struct SettingsLink: View {
+    @AppStorage(InboxEntry.key) private var saved = Data()
+    var body: some View {
+        let pending = InboxEntry.items(saved).contains { $0.version != nil && !$0.read }
+        NavigationLink(destination: SettingsScreen()) {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 21, weight: .medium)).foregroundStyle(Theme.ink)
+                .frame(width: 42, height: 42).background(.white.opacity(0.85), in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if pending {
+                        Circle().fill(.red).frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(.white, lineWidth: 1.5)).padding(4)
+                    }
+                }.frame(width: 48, height: 48)
+        }
+        .accessibilityLabel(pending ? "设置，有新版本" : "设置").buttonStyle(.plain)
+    }
+}
+
+private struct SettingsScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: VideoStore
+    @AppStorage(InboxEntry.key) private var saved = Data()
+    @AppStorage("management_disabled") private var disabled = false
+    @State private var updates = false
+
+    var body: some View {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let newVersion = InboxEntry.items(saved).compactMap(\.version).first
+        let total = Set(store.folders.flatMap { $0.videos.map(\.id) }).count
+        ZStack {
+            FrostedBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Button { dismiss() } label: {
+                            Image(systemName: "chevron.left").font(.headline)
+                                .frame(width: 42, height: 42).background(.white.opacity(0.8), in: Circle())
+                        }.accessibilityLabel("返回首页")
+                        Text("设置").font(.title2.bold())
+                    }.padding(.bottom, 8)
+                    VStack(spacing: 0) {
+                        NavigationLink(destination: FavoritesView()) {
+                            row("star.fill", "我的收藏", "\(total) 部", .orange, true)
+                        }
+                        Divider().padding(.leading, 62)
+                        Button { updates = true } label: {
+                            row("arrow.down.circle.fill", "版本更新", newVersion.map { "新版本 " + $0 } ?? version, MailStyle.green, true)
+                        }
+                    }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
+                    Text("常规状态").font(.subheadline.bold()).foregroundStyle(Theme.muted).padding(.top, 10)
+                    VStack(spacing: 0) {
+                        row("device", "当前平台", UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone", .blue)
+                        Divider().padding(.leading, 62)
+                        row("checkmark.shield.fill", "使用状态", disabled ? "已停用" : "已启用", disabled ? .red : MailStyle.green)
+                        Divider().padding(.leading, 62)
+                        row("internaldrive.fill", "收藏存储", "仅本机", Theme.muted)
+                    }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
+                }
+                .foregroundStyle(Theme.ink).buttonStyle(.plain).padding(18)
+                .frame(maxWidth: 640).frame(maxWidth: .infinity)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .disabled(updates).accessibilityHidden(updates)
+        .overlay { if updates { InboxPanel(updates: true) { updates = false } } }
+    }
+
+    private func row(_ icon: String, _ title: String, _ value: String, _ tint: Color, _ linked: Bool = false) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon == "device" ? (UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone") : icon)
+                .foregroundStyle(tint).frame(width: 34, height: 34)
+                .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+            Text(title).font(.body.weight(.medium))
+            Spacer(minLength: 0)
+            Text(value).font(.subheadline).foregroundStyle(Theme.muted)
+            if linked { Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.muted) }
+        }
+        .padding(.horizontal, 16).frame(minHeight: 66).contentShape(Rectangle())
+    }
+}
+
 private struct InboxButton: View {
     @AppStorage(InboxEntry.key) private var saved = Data()
     @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
@@ -220,7 +291,7 @@ private struct InboxButton: View {
 
     var body: some View {
         let list = InboxEntry.items(saved)
-        let pending = list.filter { !$0.read }.count
+        let pending = list.filter { $0.version == nil && !$0.read }.count
         Button(action: open) {
             Image(systemName: "bell")
                 .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.ink)
@@ -244,6 +315,7 @@ private enum MailStyle {
 }
 
 private struct InboxPanel: View {
+    var updates = false
     let close: () -> Void
     @AppStorage(InboxEntry.key) private var saved = Data()
     @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
@@ -254,7 +326,7 @@ private struct InboxPanel: View {
     @State private var draft = ""
 
     var body: some View {
-        let entries = InboxEntry.items(saved)
+        let entries = InboxEntry.items(saved).filter { ($0.version != nil) == updates }
         GeometryReader { bounds in
             let compact = bounds.size.height < 440
             ZStack {
@@ -262,7 +334,7 @@ private struct InboxPanel: View {
                     .ignoresSafeArea().onTapGesture { close() }.accessibilityHidden(true)
                 VStack(spacing: compact ? 6 : 15) {
                     HStack {
-                        Text("消息与更新").font(.system(size: 19, weight: .bold))
+                        Text(updates ? "版本更新" : "消息中心").font(.system(size: 19, weight: .bold))
                         Spacer()
                         Button(action: close) {
                             Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
@@ -270,12 +342,14 @@ private struct InboxPanel: View {
                                 .background(MailStyle.mist, in: Circle())
                         }.accessibilityLabel("关闭")
                     }
-                    HStack(spacing: 2) {
-                        segment("推送与更新", chatTab: false, unread: entries.filter { !$0.read }.count)
-                        segment("与开发者对话", chatTab: true, unread: replies)
+                    if !updates {
+                        HStack(spacing: 2) {
+                            segment("推送消息", chatTab: false, unread: entries.filter { !$0.read }.count)
+                            segment("与开发者对话", chatTab: true, unread: replies)
+                        }
+                        .padding(4).background(MailStyle.mist, in: RoundedRectangle(cornerRadius: 13))
                     }
-                    .padding(4).background(MailStyle.mist, in: RoundedRectangle(cornerRadius: 13))
-                    if chat { DeveloperConversation(draft: $draft, compact: compact) }
+                    if chat && !updates { DeveloperConversation(draft: $draft, compact: compact) }
                     else { feed(entries) }
                 }
                 .buttonStyle(.plain).tint(MailStyle.green).foregroundStyle(Theme.ink)
@@ -318,21 +392,23 @@ private struct InboxPanel: View {
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("当前版本 · \(platform) \(version)").font(.subheadline)
-                    Spacer(minLength: 4)
-                    Button(checking ? "检查中…" : "检查新版本") { Task { await refresh() } }
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(MailStyle.green)
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .background(MailStyle.faint, in: Capsule()).disabled(checking)
+                if updates {
+                    HStack {
+                        Text("当前版本 · \(platform) \(version)").font(.subheadline)
+                        Spacer(minLength: 4)
+                        Button(checking ? "检查中…" : "检查新版本") { Task { await refresh() } }
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(MailStyle.green)
+                            .padding(.horizontal, 12).padding(.vertical, 10)
+                            .background(MailStyle.faint, in: Capsule()).disabled(checking)
+                    }
                 }
                 if !status.isEmpty {
                     Text(status).font(.subheadline).foregroundStyle(Theme.muted)
-                } else if !checking {
+                } else if updates && !checking {
                     Text(entries.contains(where: { $0.version != nil }) ? "有新版本可用" : "暂无可用更新")
                         .font(.subheadline).foregroundStyle(MailStyle.green)
                 }
-                if entries.isEmpty {
+                if !updates && entries.isEmpty {
                     Divider()
                     Text("暂无推送消息").foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).padding(.vertical, 40)
@@ -341,7 +417,7 @@ private struct InboxPanel: View {
                     if item.version == nil { Divider() }
                     notice(item)
                 }
-                Text("更新由你选择安装。搜索记录和收藏只保存在本机。")
+                Text(updates ? "更新由你选择安装。" : "搜索记录和收藏只保存在本机。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.top, 6)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.refreshable { await refresh() }
@@ -497,6 +573,73 @@ private struct DeveloperConversation: View {
     }
 }
 
+struct SaveVideoButton: View {
+    @EnvironmentObject private var store: VideoStore
+    let video: Video
+    var compact = false
+    var onPicker: (Bool) -> Void = { _ in }
+    @State private var picking = false
+    @State private var creating = false
+    @State private var name = ""
+
+    var body: some View {
+        let saved = store.folders.contains { store.contains(video, in: $0.id) }
+        Button {
+            onPicker(true)
+            picking = true
+        } label: {
+            Label(saved ? "已收藏" : "加入收藏", systemImage: saved ? "star.fill" : "star")
+                .font(.system(size: compact ? 14 : 16, weight: .semibold))
+                .foregroundStyle(compact && saved ? Color.yellow : Color.white)
+                .frame(maxWidth: compact ? nil : .infinity, minHeight: compact ? 44 : 48)
+                .background(compact ? Color.clear : (saved ? MailStyle.green : Theme.coral), in: RoundedRectangle(cornerRadius: 15))
+                .contentShape(Rectangle())
+        }
+        .layoutPriority(1)
+        .sheet(isPresented: $picking, onDismiss: { onPicker(false) }) {
+            NavigationStack {
+                List {
+                    Section {
+                        if store.folders.isEmpty {
+                            Button { create("默认收藏") } label: { Label("默认收藏", systemImage: "star") }
+                        }
+                        ForEach(store.folders) { folder in
+                            let included = store.contains(video, in: folder.id)
+                            Button {
+                                store.add(video, to: folder.id)
+                                picking = false
+                            } label: {
+                                HStack {
+                                    Label(folder.name, systemImage: included ? "star.fill" : "star")
+                                    Spacer()
+                                    if included { Image(systemName: "checkmark") }
+                                }
+                            }.disabled(included)
+                        }
+                        Button { name = ""; creating = true } label: { Label("新建收藏", systemImage: "plus") }
+                    } header: { Text(verbatim: video.title).textCase(nil) }
+                }
+                .navigationTitle("加入收藏").navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { picking = false } } }
+                .alert("新建收藏", isPresented: $creating) {
+                    TextField("收藏名称", text: $name)
+                    Button("创建并收藏") { create(name) }
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("取消", role: .cancel) {}
+                }
+            }
+            .presentationDetents([.medium, .large]).tint(MailStyle.green)
+        }
+    }
+
+    private func create(_ name: String) {
+        if let id = store.createFolder(name) {
+            store.add(video, to: id)
+            picking = false
+        }
+    }
+}
+
 struct DetailView: View {
     let video: Video
     var returnTitle = "返回搜索结果"
@@ -506,11 +649,6 @@ struct DetailView: View {
     @State private var selectedEpisode: Episode?
     @State private var isLoading = true
     @State private var message = ""
-    @State private var showingFolderPicker = false
-    @State private var showingNewFolder = false
-    @State private var newFolderName = ""
-    @State private var favoriteFeedback = ""
-
     private let columns = [GridItem(.adaptive(minimum: 54, maximum: 54), spacing: 27)]
 
     var body: some View {
@@ -533,17 +671,7 @@ struct DetailView: View {
                             .font(.system(size: 14))
                             .foregroundStyle(Theme.muted)
                     }
-                    Button("加入文件夹") { showingFolderPicker = true }
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 48)
-                        .background(Theme.coral, in: RoundedRectangle(cornerRadius: 15))
-                    if !favoriteFeedback.isEmpty {
-                        Text(favoriteFeedback)
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.ink)
-                    }
+                    SaveVideoButton(video: video)
                     if isLoading {
                         ProgressView().tint(Theme.teal)
                     } else if !episodes.isEmpty {
@@ -576,28 +704,6 @@ struct DetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .fullScreenCover(item: $selectedEpisode) { episode in
             PlayerScreen(video: video, episode: episode)
-        }
-        .confirmationDialog("加入文件夹", isPresented: $showingFolderPicker) {
-            ForEach(store.folders) { folder in
-                Button((store.contains(video, in: folder.id) ? "✓ " : "") + folder.name) {
-                    store.add(video, to: folder.id)
-                    favoriteFeedback = "已加入“" + folder.name + "”"
-                }
-            }
-            Button("＋ 新建文件夹") {
-                newFolderName = ""
-                showingNewFolder = true
-            }
-        }
-        .alert("新建文件夹", isPresented: $showingNewFolder) {
-            TextField("文件夹名称", text: $newFolderName)
-            Button("创建") {
-                if let folderID = store.createFolder(newFolderName) {
-                    store.add(video, to: folderID)
-                    favoriteFeedback = "已加入“" + newFolderName.trimmingCharacters(in: .whitespacesAndNewlines) + "”"
-                }
-            }
-            Button("取消", role: .cancel) { }
         }
         .task {
             guard await DeviceManagement.shared.canUse() else {
@@ -634,7 +740,7 @@ struct FavoritesView: View {
             FrostedBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Button("返回搜索") { dismiss() }
+                    Button("返回设置") { dismiss() }
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
@@ -658,7 +764,7 @@ struct FavoritesView: View {
                         }
                     }
                     .foregroundStyle(Theme.ink)
-                    Button("＋ 新建文件夹") {
+                    Button("＋ 新建收藏") {
                         folderName = ""
                         showingNewFolder = true
                     }
@@ -698,12 +804,13 @@ struct FavoritesView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .alert("新建文件夹", isPresented: $showingNewFolder) {
-            TextField("文件夹名称", text: $folderName)
+        .alert("新建收藏", isPresented: $showingNewFolder) {
+            TextField("收藏名称", text: $folderName)
             Button("创建") { _ = store.createFolder(folderName) }
+                .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { }
         }
-        .confirmationDialog("删除全部文件夹和收藏的视频？", isPresented: $confirmingClear) {
+        .confirmationDialog("删除全部收藏及其中的影片？", isPresented: $confirmingClear) {
             Button("全部删除", role: .destructive) {
                 store.clearFolders()
                 editing = false
@@ -794,7 +901,7 @@ struct FolderView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .confirmationDialog("清空这个文件夹中的视频？", isPresented: $confirmingClear) {
+        .confirmationDialog("清空这项收藏中的影片？", isPresented: $confirmingClear) {
             Button("清空", role: .destructive) {
                 if let folder {
                     for video in folder.videos { store.remove(video, from: folderID) }

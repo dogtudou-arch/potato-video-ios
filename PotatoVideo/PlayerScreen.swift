@@ -118,6 +118,9 @@ struct PlayerScreen: View {
                 .font(.system(size: 17, weight: .medium))
                 .lineLimit(1)
             Spacer(minLength: 0)
+            SaveVideoButton(video: video, compact: true, onPicker: { open in
+                if open { hideTask?.cancel() } else { scheduleHide() }
+            })
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
