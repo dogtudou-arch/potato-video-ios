@@ -27,6 +27,7 @@ private struct VideoSurface: UIViewRepresentable {
 struct PlayerScreen: View {
     let video: Video
     let episode: Episode
+    var offlineOnly = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
@@ -267,6 +268,11 @@ struct PlayerScreen: View {
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         let local = OfflineLibrary.shared.file(for: video, episode)
+        if offlineOnly && local == nil {
+            OfflineLibrary.shared.fileError = "本机文件已失效，未切换到在线播放。"
+            dismiss()
+            return
+        }
         let item = AVPlayerItem(url: local ?? episode.url)
         let player = AVPlayer(playerItem: item)
         self.player = player
