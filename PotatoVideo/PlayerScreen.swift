@@ -271,7 +271,10 @@ struct PlayerScreen: View {
         let player = AVPlayer(playerItem: item)
         self.player = player
         let offset = LocalLibrary.shared.offset(video, episode)
-        if offset > 0 { player.seek(to: CMTime(seconds: offset, preferredTimescale: 600)) }
+        if offset > 0 {
+            _ = await player.seek(to: CMTime(seconds: offset, preferredTimescale: 600))
+            guard !Task.isCancelled, self.player === player else { return }
+        }
         player.play()
         playing = true
         controlsVisible = true
