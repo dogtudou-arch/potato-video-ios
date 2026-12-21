@@ -175,14 +175,15 @@ final class OfflineLibrary: NSObject, ObservableObject, AVAssetDownloadDelegate,
         persist()
     }
     private func finish(_ task: URLSessionTask, _ url: URL) {
-        let base = NSHomeDirectory() + "/"
+        let base = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
+        let resolved = url.resolvingSymlinksInPath().path
         guard let i = items.firstIndex(where: { $0.id == task.taskDescription }) else {
             try? FileManager.default.removeItem(at: url)
             return
         }
-        guard url.path.hasPrefix(base) else { fail(items[i].id, "文件保存失败"); return }
+        guard resolved.hasPrefix(base) else { fail(items[i].id, "文件保存失败"); return }
         items[i].error = nil
-        items[i].path = String(url.path.dropFirst(base.count))
+        items[i].path = String(resolved.dropFirst(base.count))
         items[i].progress = 1
         persist()
     }

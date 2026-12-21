@@ -258,7 +258,7 @@ struct PlayerScreen: View {
         }
     }
 
-    private func start() async {
+    @MainActor private func start() async {
         guard UsageWindow.isActive() else { dismiss(); return }
         guard await DeviceManagement.shared.canUse() else { dismiss(); return }
         guard !Task.isCancelled else { return }
