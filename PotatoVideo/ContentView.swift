@@ -24,7 +24,6 @@ struct FrostedBackground: View {
 
 struct HomeView: View {
     @EnvironmentObject private var store: VideoStore
-    @State private var inboxOpen = false
     @State private var chartIndex = 0
     @FocusState private var searchFocused: Bool
 
@@ -35,7 +34,7 @@ struct HomeView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         HStack(spacing: 4) {
-                            InboxButton { searchFocused = false; inboxOpen = true }
+                            Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
                             Spacer(minLength: 0)
                             HStack(spacing: 8) {
                                 Image("Dog").resizable().scaledToFit()
@@ -81,11 +80,6 @@ struct HomeView: View {
                     .padding(.horizontal, 18)
                     .padding(.bottom, 36)
                 }
-            }
-            .disabled(inboxOpen)
-            .accessibilityHidden(inboxOpen)
-            .overlay {
-                if inboxOpen { InboxPanel { inboxOpen = false } }
             }
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -178,17 +172,17 @@ private struct SettingsScreen: View {
 
     var body: some View {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        let newVersion = InboxEntry.items(saved).compactMap(\.version).first
+        let entries = InboxEntry.items(saved)
+        let newVersion = entries.compactMap(\.version).first
+        let unread = entries.filter { !$0.read }.count + replies
+        let hint = unread > 0 ? "\(unread) 条未读" : (newVersion.map { "新版本 " + $0 } ?? version)
         let total = Set(store.folders.flatMap { $0.videos.map(\.id) }).count
         ZStack {
             FrostedBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
-                        Button { dismiss() } label: {
-                            Image(systemName: "chevron.left").font(.headline)
-                                .frame(width: 42, height: 42).background(.white.opacity(0.8), in: Circle())
-                        }.accessibilityLabel("返回首页")
+                        BackArrow(label: "返回首页") { dismiss() }
                         Text("设置").font(.title2.bold())
                     }.padding(.bottom, 8)
                     VStack(spacing: 0) {
@@ -205,7 +199,7 @@ private struct SettingsScreen: View {
                         }
                         Divider().padding(.leading, 62)
                         Button { updates = true } label: {
-                            row("arrow.down.circle.fill", "版本更新", replies > 0 ? "\(replies) 条回复" : (newVersion.map { "新版本 " + $0 } ?? version), MailStyle.green, true)
+                            row("arrow.down.circle.fill", "版本更新", hint, MailStyle.green, true)
                         }
                     }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
                 }
@@ -232,27 +226,15 @@ private struct SettingsScreen: View {
     }
 }
 
-private struct InboxButton: View {
-    @AppStorage(InboxEntry.key) private var saved = Data()
-    @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
-    let open: () -> Void
-
+private struct BackArrow: View {
+    let label: String
+    let action: () -> Void
     var body: some View {
-        let list = InboxEntry.items(saved)
-        let pending = list.filter { !$0.read }.count
-        Button(action: open) {
-            Image(systemName: "bell")
-                .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.ink)
+        Button(action: action) {
+            Image(systemName: "chevron.left").font(.headline).foregroundStyle(Theme.ink)
                 .frame(width: 42, height: 42).background(.white.opacity(0.85), in: Circle())
-                .overlay(alignment: .topTrailing) {
-                    if pending + replies > 0 {
-                        Circle().fill(Color.red).frame(width: 10, height: 10)
-                            .overlay(Circle().stroke(.white, lineWidth: 1.5)).padding(4)
-                    }
-                }.frame(width: 48, height: 48)
-        }
-        .accessibilityLabel("推送、更新与开发者对话，共 \(pending + replies) 条未读")
-        .buttonStyle(.plain)
+                .frame(width: 44, height: 44).contentShape(Circle())
+        }.buttonStyle(.plain).accessibilityLabel(label)
     }
 }
 
@@ -600,15 +582,11 @@ struct DetailView: View {
             FrostedBackground()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Button(returnTitle) { dismiss() }
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Theme.teal, in: RoundedRectangle(cornerRadius: 16))
-                    Text(video.title)
-                        .font(.system(size: 23))
-                        .foregroundStyle(Theme.ink)
+                    HStack(spacing: 12) {
+                        BackArrow(label: returnTitle) { dismiss() }
+                        Text(video.title).font(.title2.bold()).foregroundStyle(Theme.ink)
+                            .multilineTextAlignment(.leading)
+                    }
                     let subtitle = [video.year, video.remarks].filter { !$0.isEmpty }.joined(separator: " · ")
                     if !subtitle.isEmpty {
                         Text(subtitle)
@@ -676,94 +654,176 @@ struct DetailView: View {
     }
 }
 
-struct FavoritesView: View {
-    @EnvironmentObject private var store: VideoStore
+private struct CollectionPage<Items: View>: View {
+    let title: String
+    let backLabel: String
+    let empty: Bool
+    @Binding var editing: Bool
+    var create: (() -> Void)? = nil
+    let clear: () -> Void
+    @ViewBuilder let items: () -> Items
     @Environment(\.dismiss) private var dismiss
-    @State private var editing = false
-    @State private var confirmingClear = false
-    @State private var showingNewFolder = false
-    @State private var folderName = ""
+
+    private var columns: [GridItem] {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return [GridItem(.adaptive(minimum: 158, maximum: 216), spacing: 14)]
+        }
+        return Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
+    }
 
     var body: some View {
         ZStack {
             FrostedBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Button("返回设置") { dismiss() }
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Theme.teal, in: RoundedRectangle(cornerRadius: 16))
-                    HStack {
-                        Text("我的收藏")
-                            .font(.system(size: 23, weight: .bold))
-                        Spacer()
-                        if !store.folders.isEmpty {
-                            if editing {
-                                Button("全部删除") { confirmingClear = true }
-                                    .foregroundStyle(Theme.muted)
-                                Button("完成") { editing = false }
-                            } else {
-                                Button { editing = true } label: {
-                                    Image(systemName: "trash").frame(width: 44, height: 44)
-                                }
-                                .accessibilityLabel("编辑收藏")
-                            }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 10) {
+                    BackArrow(label: backLabel) { dismiss() }
+                    Text(verbatim: title).font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.75)
+                    Spacer(minLength: 0)
+                    if !empty {
+                        if editing {
+                            Button(action: clear) {
+                                Image(systemName: "trash").foregroundStyle(.red).frame(width: 44, height: 44)
+                            }.accessibilityLabel("全部删除")
                         }
+                        Button(editing ? "完成" : "编辑") { editing.toggle() }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(editing ? MailStyle.green : Theme.ink)
+                            .frame(minWidth: 44, minHeight: 44)
                     }
-                    .foregroundStyle(Theme.ink)
-                    Button("＋ 新建收藏") {
-                        folderName = ""
-                        showingNewFolder = true
-                    }
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(Theme.teal, in: RoundedRectangle(cornerRadius: 15))
-
-                    ForEach(store.folders) { folder in
-                        HStack {
-                            NavigationLink(destination: FolderView(folderID: folder.id)) {
-                                Text(folder.name + "（\(folder.videos.count)）")
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .disabled(editing)
-                            if editing {
-                                Button {
-                                    store.deleteFolder(folder.id)
-                                    if store.folders.isEmpty { editing = false }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 13))
-                                        .frame(width: 36, height: 44)
-                                }
-                                .accessibilityLabel("删除" + folder.name)
-                            }
-                        }
-                        .font(.system(size: 16))
-                        .foregroundStyle(Theme.ink)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(.white.opacity(0.86), in: RoundedRectangle(cornerRadius: 14))
+                    if let create, !editing {
+                        Button(action: create) {
+                            Image(systemName: "plus").font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(.white).frame(width: 40, height: 40)
+                                .background(MailStyle.green, in: Circle())
+                                .frame(width: 44, height: 44).contentShape(Circle())
+                        }.accessibilityLabel("新建收藏")
                     }
                 }
-                .padding(18)
+                .padding(.horizontal, 18).padding(.top, 18)
+                if empty {
+                    VStack(spacing: 12) {
+                        Image(systemName: create == nil ? "film" : "star")
+                            .font(.system(size: 34, weight: .medium)).foregroundStyle(MailStyle.green)
+                            .frame(width: 76, height: 76).background(.white.opacity(0.78), in: Circle())
+                        Text(create == nil ? "还没有收藏的影片" : "还没有收藏").font(.headline)
+                        Text(create == nil ? "在影片详情里点「加入收藏」" : "点右上角的 + 新建收藏")
+                            .font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 14) { items() }
+                            .padding(.horizontal, 18).padding(.vertical, 8)
+                    }
+                }
             }
+            .frame(maxWidth: 760, maxHeight: .infinity, alignment: .topLeading)
+            .foregroundStyle(Theme.ink).buttonStyle(.plain)
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+}
+
+private struct CollectionTile: View {
+    let title: String
+    let description: String
+    let index: Int
+    let isVideo: Bool
+    private static let accents = [
+        Color(red: 0.04, green: 0.53, blue: 0.44), Color(red: 0.89, green: 0.39, blue: 0.24),
+        Color(red: 0.30, green: 0.46, blue: 0.78), Color(red: 0.53, green: 0.40, blue: 0.74)
+    ]
+    private var accent: Color { Self.accents[index % Self.accents.count] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack {
+                LinearGradient(colors: [accent.opacity(0.10), accent.opacity(0.24)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                RoundedRectangle(cornerRadius: 11).fill(accent.opacity(0.30))
+                    .frame(width: 56, height: 54).rotationEffect(.degrees(-12)).offset(x: -5, y: -3)
+                RoundedRectangle(cornerRadius: 11).fill(.white.opacity(0.95))
+                    .frame(width: 56, height: 54).rotationEffect(.degrees(-5)).offset(y: -1)
+                RoundedRectangle(cornerRadius: 11).fill(accent.gradient).frame(width: 56, height: 50)
+                    .overlay {
+                        Image(systemName: isVideo ? "play.fill" : "star.fill")
+                            .font(.system(size: 23, weight: .semibold)).foregroundStyle(.white)
+                    }
+                    .shadow(color: accent.opacity(0.20), radius: 5, y: 4)
+                    .offset(x: 3, y: 4)
+            }
+            .frame(height: 104).clipShape(RoundedRectangle(cornerRadius: 13))
+            VStack(alignment: .leading, spacing: 6) {
+                Text(verbatim: title).font(.system(size: 18, weight: .semibold))
+                    .lineLimit(2, reservesSpace: isVideo).multilineTextAlignment(.leading)
+                HStack(spacing: 5) {
+                    Text(verbatim: description).font(.system(size: 14)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold))
+                }.foregroundStyle(Theme.muted)
+            }.padding(.horizontal, 8).padding(.top, 11).padding(.bottom, 9)
+        }
+        .padding(5).background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 18))
+        .contentShape(RoundedRectangle(cornerRadius: 18))
+    }
+}
+
+private struct EditableTile<Destination: View>: View {
+    let tile: CollectionTile
+    let editing: Bool
+    let remove: () -> Void
+    @ViewBuilder let destination: () -> Destination
+    var body: some View {
+        NavigationLink(destination: destination()) { tile }
+            .disabled(editing)
+            .overlay(alignment: .topTrailing) {
+                if editing {
+                    Button(action: remove) {
+                        Image(systemName: "minus.circle.fill").font(.system(size: 25))
+                            .symbolRenderingMode(.palette).foregroundStyle(.white, .red)
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel("删除" + tile.title)
+                }
+            }
+    }
+}
+
+struct FavoritesView: View {
+    @EnvironmentObject private var store: VideoStore
+    @State private var editing = false
+    @State private var confirmingClear = false
+    @State private var showingNewFolder = false
+    @State private var folderName = ""
+    @State private var removing: FavoriteFolder?
+
+    var body: some View {
+        CollectionPage(title: "我的收藏", backLabel: "返回设置", empty: store.folders.isEmpty,
+                       editing: $editing, create: { folderName = ""; showingNewFolder = true },
+                       clear: { confirmingClear = true }) {
+            ForEach(Array(store.folders.enumerated()), id: \.element.id) { index, folder in
+                EditableTile(tile: CollectionTile(title: folder.name, description: "\(folder.videos.count) 部影片",
+                                                index: index, isVideo: false),
+                             editing: editing, remove: { removing = folder }) {
+                    FolderView(folderID: folder.id)
+                }
+            }
+        }
         .alert("新建收藏", isPresented: $showingNewFolder) {
             TextField("收藏名称", text: $folderName)
             Button("创建") { _ = store.createFolder(folderName) }
                 .disabled(folderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("取消", role: .cancel) { }
         }
-        .confirmationDialog("删除全部收藏及其中的影片？", isPresented: $confirmingClear) {
-            Button("全部删除", role: .destructive) {
-                store.clearFolders()
-                editing = false
+        .alert("删除收藏？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { folder in
+            Button("删除", role: .destructive) {
+                store.deleteFolder(folder.id)
+                if store.folders.isEmpty { editing = false }
             }
+            Button("取消", role: .cancel) { }
+        } message: { folder in Text("将删除「\(folder.name)」和其中的收藏记录。") }
+        .confirmationDialog("删除全部收藏及其中的影片？", isPresented: $confirmingClear) {
+            Button("全部删除", role: .destructive) { store.clearFolders(); editing = false }
         }
     }
 }
@@ -771,90 +831,35 @@ struct FavoritesView: View {
 struct FolderView: View {
     let folderID: UUID
     @EnvironmentObject private var store: VideoStore
-    @Environment(\.dismiss) private var dismiss
     @State private var editing = false
     @State private var confirmingClear = false
-
+    @State private var removing: Video?
     private var folder: FavoriteFolder? { store.folders.first { $0.id == folderID } }
 
     var body: some View {
-        ZStack {
-            FrostedBackground()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    Button("返回我的收藏") { dismiss() }
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Theme.teal, in: RoundedRectangle(cornerRadius: 16))
-                    if let folder {
-                        HStack {
-                            Text(folder.name)
-                                .font(.system(size: 23, weight: .bold))
-                            Spacer()
-                            if !folder.videos.isEmpty {
-                                if editing {
-                                    Button("全部删除") { confirmingClear = true }
-                                        .foregroundStyle(Theme.muted)
-                                    Button("完成") { editing = false }
-                                } else {
-                                    Button { editing = true } label: {
-                                        Image(systemName: "trash").frame(width: 44, height: 44)
-                                    }
-                                    .accessibilityLabel("编辑收藏视频")
-                                }
-                            }
-                        }
-                        .foregroundStyle(Theme.ink)
-                        if folder.videos.isEmpty {
-                            Text("还没有收藏的视频")
-                                .font(.system(size: 15))
-                                .foregroundStyle(Theme.muted)
-                        }
-                        ForEach(folder.videos) { video in
-                            HStack {
-                                NavigationLink(destination: DetailView(video: video, returnTitle: "返回收藏列表")) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(video.title).font(.system(size: 16, weight: .medium))
-                                        if !video.details.isEmpty {
-                                            Text(video.details)
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(Theme.muted)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .disabled(editing)
-                                if editing {
-                                    Button {
-                                        store.remove(video, from: folderID)
-                                        if store.folders.first(where: { $0.id == folderID })?.videos.isEmpty == true {
-                                            editing = false
-                                        }
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 13))
-                                            .frame(width: 36, height: 44)
-                                    }
-                                    .accessibilityLabel("删除" + video.title)
-                                }
-                            }
-                            .foregroundStyle(Theme.ink)
-                            .padding(14)
-                            .background(.white.opacity(0.86), in: RoundedRectangle(cornerRadius: 14))
-                        }
-                    }
+        let videos = folder?.videos ?? []
+        CollectionPage(title: folder?.name ?? "收藏", backLabel: "返回我的收藏", empty: videos.isEmpty,
+                       editing: $editing, clear: { confirmingClear = true }) {
+            ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                EditableTile(tile: CollectionTile(title: video.title,
+                                                description: video.details.isEmpty ? video.source.name : video.details,
+                                                index: index, isVideo: true),
+                             editing: editing, remove: { removing = video }) {
+                    DetailView(video: video, returnTitle: "返回收藏列表")
                 }
-                .padding(18)
             }
         }
-        .toolbar(.hidden, for: .navigationBar)
+        .alert("移除影片？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { video in
+            Button("移除", role: .destructive) {
+                store.remove(video, from: folderID)
+                if folder?.videos.isEmpty != false { editing = false }
+            }
+            Button("取消", role: .cancel) { }
+        } message: { video in Text("将「\(video.title)」从这项收藏移除。") }
         .confirmationDialog("清空这项收藏中的影片？", isPresented: $confirmingClear) {
             Button("清空", role: .destructive) {
-                if let folder {
-                    for video in folder.videos { store.remove(video, from: folderID) }
-                }
+                for video in videos { store.remove(video, from: folderID) }
                 editing = false
             }
         }
