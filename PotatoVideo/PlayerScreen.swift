@@ -24,6 +24,28 @@ private struct VideoSurface: UIViewRepresentable {
     }
 }
 
+// Standard fullscreen corners, pointed inward when the playback surface is wide.
+private struct OrientationIcon: Shape {
+    let collapse: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let size = min(rect.width, rect.height) * 0.31
+        for x: CGFloat in [-1, 1] {
+            for y: CGFloat in [-1, 1] {
+                let inset = collapse ? size : 0
+                let corner = CGPoint(x: rect.midX + x * (rect.width / 2 - inset),
+                                     y: rect.midY + y * (rect.height / 2 - inset))
+                let length = collapse ? size : -size
+                path.move(to: CGPoint(x: corner.x + x * length, y: corner.y))
+                path.addLine(to: corner)
+                path.addLine(to: CGPoint(x: corner.x, y: corner.y + y * length))
+            }
+        }
+        return path
+    }
+}
+
 struct PlayerScreen: View {
     let video: Video
     let episode: Episode
@@ -31,6 +53,8 @@ struct PlayerScreen: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
+    // Only the current playback session keeps an explicit orientation.
+    @State private var manualLandscape: Bool?
     @State private var controlsVisible = true
     @State private var playing = true
     @State private var currentTime = 0.0
@@ -53,20 +77,26 @@ struct PlayerScreen: View {
 
     var body: some View {
         GeometryReader { geometry in
+            // Rotate the whole stage if the window stays fixed (rotation lock or iPad split view).
+            // Derive the transform from actual bounds so UIKit rotation never rotates the video twice.
+            let windowLandscape = geometry.size.width > geometry.size.height
+            let landscape = manualLandscape ?? windowLandscape
+            let rotated = landscape != windowLandscape
+            let stage = rotated ? CGSize(width: geometry.size.height, height: geometry.size.width) : geometry.size
             ZStack {
                 Color.black.ignoresSafeArea()
                 VideoSurface(player: player)
-                    .frame(width: geometry.size.width, height: geometry.size.height)
+                    .frame(width: stage.width, height: stage.height)
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(perform: toggleControls)
-                    .simultaneousGesture(drag(in: geometry.size))
+                    .simultaneousGesture(drag(in: stage))
 
                 if controlsVisible {
                     VStack(spacing: 0) {
                         topCurtain
                         Spacer(minLength: 0)
-                        bottomCurtain
+                        bottomCurtain(landscape: landscape)
                     }
                 }
 
@@ -97,8 +127,11 @@ struct PlayerScreen: View {
                     .allowsHitTesting(false)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: stage.width, height: stage.height)
+            .rotationEffect(.degrees(rotated ? (landscape ? 90 : -90) : 0))
+            .frame(width: geometry.size.width, height: geometry.size.height)
         }
+        .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .task { await start() }
         .onDisappear(perform: stop)
@@ -133,7 +166,7 @@ struct PlayerScreen: View {
         .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
     }
 
-    private var bottomCurtain: some View {
+    private func bottomCurtain(landscape: Bool) -> some View {
         VStack(spacing: 4) {
             Slider(value: Binding(
                 get: { duration > 0 ? currentTime / duration : 0 },
@@ -150,7 +183,7 @@ struct PlayerScreen: View {
             })
             .tint(.white)
 
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 Button {
                     guard let player else { return }
                     if playing { player.pause() } else { player.play() }
@@ -162,7 +195,20 @@ struct PlayerScreen: View {
                 }
                 Text(time(currentTime) + " / " + time(duration))
                     .font(.system(size: 13, design: .monospaced))
-                Spacer()
+                    .lineLimit(1).minimumScaleFactor(0.72)
+                Spacer(minLength: 0)
+                Button {
+                    manualLandscape = !landscape
+                    requestOrientation(landscape ? .portrait : .landscape)
+                    scheduleHide()
+                } label: {
+                    OrientationIcon(collapse: landscape)
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
+                        .frame(width: 20, height: 20)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(landscape ? "切换到竖屏" : "切换到横屏")
             }
             .foregroundStyle(.white)
         }
@@ -285,7 +331,7 @@ struct PlayerScreen: View {
         playing = true
         controlsVisible = true
         scheduleHide()
-        requestOrientation(.landscape)
+        if manualLandscape == nil { requestOrientation(.landscape) }
     }
 
     private func rememberPosition() {
@@ -344,8 +390,11 @@ struct PlayerScreen: View {
     }
 
     private func requestOrientation(_ orientation: UIInterfaceOrientationMask) {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation))
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive && $0.windows.contains(where: { $0.isKeyWindow }) }) else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: orientation)) { _ in
+            // When the system declines, the player can still rotate inside the current window.
+        }
     }
 
     private func time(_ seconds: Double) -> String {
