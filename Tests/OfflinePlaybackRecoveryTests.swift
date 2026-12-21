@@ -1,29 +1,67 @@
+import AVFoundation
+
 @main
 struct OfflinePlaybackRecoveryTests {
-    static func main() {
+    @MainActor static func main() async {
         var monitor = OfflinePlaybackRecovery()
-        // A seek with no completion must not be masked by an old playback time.
-        for i in 0..<12 {
-            precondition(monitor.observe(now: Double(i)/2, position: nil, failed: false) == .none)
+        for i in 0..<24 {
+            precondition(!monitor.needsHelp(now: Double(i)/2, position: nil, failed: false))
         }
-        precondition(monitor.observe(now: 6, position: nil, failed: false) == .reopen)
-        precondition(monitor.observe(now: 7, position: 241, failed: false) == .none)
-        precondition(monitor.observe(now: 9.5, position: 241, failed: false) == .resume)
-        precondition(monitor.observe(now: 11, position: 241, failed: false) == .none)
-        precondition(monitor.observe(now: 13, position: 241, failed: false) == .stop)
-
-        monitor = OfflinePlaybackRecovery()
-        precondition(monitor.observe(now: 0, position: 32, failed: true) == .reopen)
-        for i in 1...24 {
-            let t = Double(i)/2
-            precondition(monitor.observe(now: t, position: 32+t, failed: false) == .none)
-        }
-        // A long pause or a trip to the background is never counted as a stall.
+        precondition(monitor.needsHelp(now: 12, position: nil, failed: false))
+        _ = monitor.needsHelp(now: 12.5, position: 22, failed: false)
+        precondition(!monitor.needsHelp(now: 13, position: 22.5, failed: false))
         monitor.suspend()
-        precondition(monitor.observe(now: 900, position: 44, failed: false) == .none)
-        precondition(monitor.observe(now: 903, position: 44, failed: false) == .resume)
-        precondition(monitor.observe(now: 906, position: 44, failed: false) == .reopen)
-        precondition(monitor.observe(now: 907, position: nil, failed: true) == .stop)
-        print("Offline recovery checks passed")
+        precondition(!monitor.needsHelp(now: 900, position: 22.5, failed: false))
+        precondition(monitor.needsHelp(now: 901, position: 22.5, failed: true))
+
+        await exercise(URL(fileURLWithPath: CommandLine.arguments[1]))
+        if CommandLine.arguments.count > 2 {
+            await exercise(URL(string: CommandLine.arguments[2])!)
+        }
+    }
+
+    @MainActor static func exercise(_ url: URL) async {
+        let transport = PlaybackTransport()
+        transport.open(url, at: 10)
+        let initial = transport.player!
+        await requireMovement(transport, near: 10)
+        transport.seek(to: 3)
+        transport.seek(to: 5)
+        transport.seek(to: 18)
+        await requireMovement(transport, near: 18)
+        precondition(transport.player === initial)
+        transport.seek(to: 6)
+        transport.pause()
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        precondition(!transport.playing && initial.rate == 0)
+        transport.play()
+        await requireMovement(transport, near: 6)
+        transport.beginInterruption()
+        transport.pause()
+        transport.endInterruption(shouldResume: true)
+        precondition(!transport.playing && initial.rate == 0)
+        transport.seek(to: 14)
+        transport.open(url, at: 0)
+        await requireMovement(transport, near: 0)
+        transport.close()
+        precondition(transport.player == nil && transport.pendingTarget == nil)
+        print("AVPlayer \(url.pathExtension) resume / rapid seeks / pause / restart passed")
+    }
+
+    @MainActor static func requireMovement(_ transport: PlaybackTransport, near target: Double) async {
+        let player = transport.player!
+        var first: Double?
+        for _ in 0..<150 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            if transport.failed { fatalError("Player error: \(String(describing: player.currentItem?.error))") }
+            guard transport.pendingTarget == nil, player.timeControlStatus == .playing else { continue }
+            let position = player.currentTime().seconds
+            if first == nil {
+                precondition(abs(position - target) < 2.5, "Wrong target \(position), expected \(target)")
+                first = position
+            }
+            if let first, position > first + 0.65 { return }
+        }
+        fatalError("No playback progress near \(target) (time \(player.currentTime().seconds), status \(player.timeControlStatus.rawValue))")
     }
 }

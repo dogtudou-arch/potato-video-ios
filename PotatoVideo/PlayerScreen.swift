@@ -52,12 +52,14 @@ struct PlayerScreen: View {
     var download: SavedEpisode?
 
     @Environment(\.dismiss) private var dismiss
-    @State private var player: AVPlayer?
+    @StateObject private var transport = PlaybackTransport()
+    private var player: AVPlayer? { transport.player }
+    private var playing: Bool { transport.playing }
+    private var pendingTarget: Double? { transport.pendingTarget }
     @State private var rotateInPlace = false
     @State private var orientationTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controlsVisible = true
-    @State private var playing = true
     @State private var currentTime = 0.0
     @State private var duration = 0.0
     @State private var lastSaved = Date.distantPast
@@ -66,10 +68,8 @@ struct PlayerScreen: View {
     @State private var seeking = false
     @State private var seekHint: String?
     @State private var localURL: URL?
-    @State private var pendingTarget: Double?
-    @State private var seekTask: Task<Void, Never>?
     @State private var recovery = OfflinePlaybackRecovery()
-    @State private var recoveryFailed = false
+    @State private var showLocalHelp = false
     @State private var showSpinner = false
     @State private var lastQuality = 0
     @State private var gestureKind: GestureKind = .none
@@ -105,7 +105,9 @@ struct PlayerScreen: View {
                     }
                 }
 
-                if let seekHint {
+                if showLocalHelp && !seeking {
+                    localHelp
+                } else if let seekHint {
                     Text(seekHint)
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(.white)
@@ -149,17 +151,28 @@ struct PlayerScreen: View {
             recovery.suspend()
             if phase != .active { rememberPosition() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { event in
-            guard localURL != nil, let code = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  code == AVAudioSession.InterruptionType.began.rawValue else { return }
-            pausePlayback()
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: RunLoop.main)) { event in
+            guard let code = event.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: code) else { return }
+            switch type {
+            case .began:
+                transport.beginInterruption()
+                recovery.suspend()
+            case .ended:
+                let flags = event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                transport.endInterruption(shouldResume: AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume))
+            @unknown default: break
+            }
         }
-        .alert("本地播放停住了", isPresented: $recoveryFailed) {
-            Button("从这里重试") { retryLocal(advance: 0) }
-            Button("向后跳 15 秒") { retryLocal(advance: 15) }
-            Button("返回", role: .cancel) { dismiss() }
-        } message: {
-            Text("已保留下载文件和播放位置。可以重试，或跳过这一段继续看。")
+        .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
+            .receive(on: RunLoop.main)) { event in
+            guard let ended = event.object as? AVPlayerItem, ended === player?.currentItem,
+                  !seeking, pendingTarget == nil else { return }
+            transport.pause()
+            showLocalHelp = false
+            controlsVisible = true
+            hideTask?.cancel()
         }
         .onReceive(ticker) { _ in tick() }
     }
@@ -207,19 +220,19 @@ struct PlayerScreen: View {
 
             HStack(spacing: 10) {
                 Button {
-                    guard let player else { return }
-                    if playing {
-                        pausePlayback()
+                    guard player != nil else { return }
+                    if showLocalHelp || (localURL != nil && transport.failed) {
+                        retryLocal(at: currentTime)
+                    } else if playing {
+                        transport.pause()
                     } else {
-                        playing = true
-                        recovery = OfflinePlaybackRecovery()
-                        if duration > 0 && currentTime >= duration - 0.15 {
-                            seek(to: 0)
-                        } else if pendingTarget == nil { resume(player) }
+                        recovery.suspend()
+                        if duration > 0 && currentTime >= duration - 0.15 { seek(to: 0) }
+                        transport.play()
                     }
                     scheduleHide()
                 } label: {
-                    Image(systemName: playing ? "pause.fill" : "play.fill")
+                    Image(systemName: showLocalHelp ? "arrow.clockwise" : (playing ? "pause.fill" : "play.fill"))
                         .frame(width: 30, height: 32)
                 }
                 Text(time(currentTime) + " / " + time(duration))
@@ -319,121 +332,59 @@ struct PlayerScreen: View {
         }
     }
 
-    private func pausePlayback() {
-        playing = false
-        player?.pause()
-        showSpinner = false
+    private func seek(to target: Double) {
+        guard target.isFinite else { return }
+        if localURL != nil && (showLocalHelp || transport.failed) {
+            retryLocal(at: target)
+            return
+        }
         recovery.suspend()
-    }
-
-    private func resume(_ player: AVPlayer) {
-        guard playing, pendingTarget == nil else { return }
-        if localURL != nil, player.currentItem?.status == .readyToPlay {
-            player.playImmediately(atRate: 1)
-        } else {
-            player.play()
-        }
-    }
-
-    private func cancelSeek() {
-        seekTask?.cancel()
-        seekTask = nil
-        player?.currentItem?.cancelPendingSeeks()
-        pendingTarget = nil
-    }
-
-    private func seek(to target: Double, recovering: Bool = false) {
-        guard let player, let item = player.currentItem, target.isFinite else { return }
-        cancelSeek()
-        if !recovering { recovery = OfflinePlaybackRecovery() }
-        let local = localURL != nil
-        if local { player.pause() }
-        pendingTarget = target
         currentTime = target
-        seekTask = Task { @MainActor in
-            // A downloaded HLS package needs its timeline before the first seek.
-            // Coalesce quick swipes and ignore completions from superseded items.
-            if local {
-                try? await Task.sleep(nanoseconds: 120_000_000)
-                while !Task.isCancelled && item.status == .unknown && player.status != .failed {
-                    try? await Task.sleep(nanoseconds: 80_000_000)
-                }
-            }
-            guard !Task.isCancelled, self.player === player, player.currentItem === item else { return }
-            let destination = CMTime(seconds: target, preferredTimescale: 600)
-            let ok: Bool
-            if local {
-                // On a retry allow a preceding keyframe instead of demanding
-                // the same sample that stalled. Never silently skip a segment.
-                let before = CMTime(seconds: recovering ? 4 : 0.5, preferredTimescale: 600)
-                ok = await player.seek(to: destination, toleranceBefore: before,
-                                       toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
-            } else {
-                ok = await player.seek(to: destination)
-            }
-            guard !Task.isCancelled, self.player === player, player.currentItem === item else { return }
-            if !ok && local { return } // The watchdog still owns the requested position.
-            pendingTarget = nil
-            if playing { resume(player) }
-        }
+        transport.seek(to: target)
     }
 
-    private func openLocal(_ url: URL, at position: Double, recovering: Bool = false) {
-        guard url.isFileURL else { return }
-        cancelSeek()
-        let volume = player?.volume ?? 1
-        player?.pause()
-        let restrictions = AVAssetReferenceRestrictions.defaultPolicy.union(.forbidLocalReferenceToRemote)
-        let asset = AVURLAsset(url: url, options: [
-            AVURLAssetReferenceRestrictionsKey: NSNumber(value: restrictions.rawValue),
-            AVURLAssetAllowsCellularAccessKey: false
-        ])
-        let item = AVPlayerItem(asset: asset)
-        let replacement = AVPlayer(playerItem: item)
-        replacement.volume = volume
-        localURL = url
-        player = replacement
-        currentTime = position
-        showSpinner = recovering
-        if position > 0 {
-            seek(to: position, recovering: recovering)
-        } else {
-            resume(replacement)
+    private var localHelp: some View {
+        VStack(spacing: 12) {
+            Text(transport.failed ? "本地视频读取失败" : "本地视频仍在加载")
+                .font(.headline)
+            if let error = (player?.currentItem?.error ?? player?.error) as NSError? {
+                Text("\(error.domain) \(error.code)").font(.caption)
+            }
+            HStack {
+                Button("从头播放") { retryLocal(at: 0) }
+                Button("从这里重试") { retryLocal(at: currentTime) }
+                Button("跳过 15 秒") { retryLocal(at: currentTime + 15) }
+            }
+            .font(.subheadline)
+            .buttonStyle(.bordered)
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
         }
+        .foregroundStyle(.white)
+        .padding(14)
+        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 12)
     }
 
-    private func retryLocal(advance: Double) {
+    private func retryLocal(at position: Double) {
         guard let localURL else { return }
-        let target = currentTime + advance
-        recovery = OfflinePlaybackRecovery()
-        playing = true
-        openLocal(localURL, at: duration > 0 ? min(target, max(0, duration - 1)) : target, recovering: true)
+        let target = duration > 0 ? min(position, max(0, duration - 1)) : position
+        showLocalHelp = false
+        recovery.suspend()
+        currentTime = target
+        didPlay = false
+        transport.open(localURL, at: target)
         scheduleHide()
     }
 
-    private func checkLocalPlayback(_ player: AVPlayer, seconds: Double) {
-        guard let localURL, playing, !seeking, scenePhase == .active, !recoveryFailed else {
+    private func checkLocalPlayback(seconds: Double) {
+        guard playing, !seeking, scenePhase == .active else {
             recovery.suspend()
             return
         }
-        let failed = player.status == .failed || player.currentItem?.status == .failed
-        if !failed, pendingTarget == nil, duration > 0, seconds.isFinite, seconds >= duration - 0.15 {
-            if player.timeControlStatus == .paused { pausePlayback() }
-            return
-        }
-        let action = recovery.observe(now: ProcessInfo.processInfo.systemUptime,
-                                      position: pendingTarget == nil && seconds.isFinite ? seconds : nil,
-                                      failed: failed)
-        switch action {
-        case .none: break
-        case .resume: resume(player)
-        case .reopen:
-            openLocal(localURL, at: pendingTarget ?? currentTime, recovering: true)
-        case .stop:
-            pausePlayback()
-            cancelSeek()
-            recoveryFailed = true
-        }
+        showLocalHelp = recovery.needsHelp(now: ProcessInfo.processInfo.systemUptime,
+                                           position: pendingTarget == nil ? seconds : nil,
+                                           failed: transport.failed)
     }
 
     private func toggleControls() {
@@ -458,28 +409,27 @@ struct PlayerScreen: View {
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         let offset = LocalLibrary.shared.offset(video, episode)
-        playing = true
+        let source: URL
         if let download {
-            guard let url = download.file else {
+            guard let url = download.file, url.isFileURL else {
                 OfflineLibrary.shared.fileError = "本机文件已失效，未切换到在线播放。"
                 dismiss()
                 return
             }
-            openLocal(url, at: offset)
-        } else if let url = OfflineLibrary.shared.file(for: video, episode) {
-            openLocal(url, at: offset)
+            source = url
         } else {
-            let stream = AVPlayer(url: episode.url)
-            player = stream
-            if offset > 0 { seek(to: offset) } else { stream.play() }
+            source = OfflineLibrary.shared.file(for: video, episode) ?? episode.url
         }
+        localURL = source.isFileURL ? source : nil
+        currentTime = offset
+        transport.open(source, at: offset)
         controlsVisible = true
         scheduleHide()
         if !rotateInPlace && orientationTask == nil { requestOrientation(.landscape) }
     }
 
     private func rememberPosition() {
-        guard didPlay, !seeking, pendingTarget == nil, !recoveryFailed,
+        guard didPlay, !seeking, pendingTarget == nil, !showLocalHelp,
               let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
         lastSaved = Date()
         LocalLibrary.shared.save(video, episode, seconds, duration)
@@ -493,10 +443,7 @@ struct PlayerScreen: View {
         hintTask?.cancel()
         orientationTask?.cancel()
         orientationTask = nil
-        cancelSeek()
-        player?.pause()
-        player?.replaceCurrentItem(with: nil)
-        player = nil
+        transport.close()
         requestOrientation(.portrait)
     }
 
@@ -511,20 +458,18 @@ struct PlayerScreen: View {
             }
         }
         guard UsageWindow.isActive() else {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
+            transport.close()
             dismiss()
             return
         }
         guard let player else { return }
         let seconds = player.currentTime().seconds
-        if !seeking, pendingTarget == nil, seconds.isFinite, !recoveryFailed { currentTime = seconds }
+        if !seeking, pendingTarget == nil, seconds.isFinite, !transport.failed { currentTime = seconds }
         let length = player.currentItem?.duration.seconds ?? 0
         if length.isFinite && length > 0 && length != duration { duration = length }
         showSpinner = playing && (pendingTarget != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-        if localURL != nil { checkLocalPlayback(player, seconds: seconds) }
-        guard self.player === player else { return }
-        if player.timeControlStatus == .playing && pendingTarget == nil {
+        if localURL != nil { checkLocalPlayback(seconds: seconds) }
+        if playing, player.timeControlStatus == .playing, pendingTarget == nil {
             didPlay = true
             if Date().timeIntervalSince(lastSaved) > 10 { rememberPosition() }
         }
