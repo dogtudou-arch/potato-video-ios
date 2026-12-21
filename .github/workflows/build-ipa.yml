@@ -6,7 +6,7 @@ on:
 
 jobs:
   ipa:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - name: Check out source
         uses: actions/checkout@v4
