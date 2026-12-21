@@ -123,6 +123,62 @@ struct InboxEntry: Codable, Identifiable {
     }
 }
 
+
+struct ChatEntry: Identifiable, Decodable {
+    let id: Int
+    let sender: String
+    let text: String
+    let sent_at: String
+
+    var time: String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: sent_at)?.formatted(date: .abbreviated, time: .shortened) ?? ""
+    }
+}
+
+struct ChatPage: Decodable {
+    let messages: [ChatEntry]
+    let unread: Int
+    let has_more: Bool
+}
+
+enum DeveloperAPI {
+    static let unreadKey = "developer_chat_unread"
+    static let key: String = {
+        let defaults = UserDefaults.standard
+        if let value = defaults.string(forKey: "developer_chat_key") { return value }
+        let value = (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "").lowercased()
+        defaults.set(value, forKey: "developer_chat_key")
+        return value
+    }()
+
+    @MainActor static func exchange(text: String? = nil, nonce: String? = nil, before: Int? = nil,
+                                    read: Int? = nil, retry: Bool = true) async throws -> ChatPage {
+        guard let id = UIDevice.current.identifierForVendor?.uuidString, let appID = Bundle.main.bundleIdentifier
+        else { throw URLError(.userAuthenticationRequired) }
+        var payload: [String: Any] = [
+            "platform": UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "ios",
+            "device_id": id, "app_id": appID, "chat_key": key
+        ]
+        if let text, let nonce { payload["text"] = text; payload["nonce"] = nonce }
+        if let before { payload["before"] = before }
+        if let read { payload["read_to"] = read; payload["ack_only"] = true }
+        var request = URLRequest(url: URL(string: "https://rui.tail735079.ts.net/potato/api/chat")!, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 409 && retry {
+            _ = await DeviceManagement.shared.canUse(force: true)
+            return try await exchange(text: text, nonce: nonce, before: before, read: read, retry: false)
+        }
+        guard status == 200 else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(ChatPage.self, from: data)
+    }
+}
+
 actor DeviceManagement {
     static let shared = DeviceManagement()
     private let endpoint = URL(string: "https://rui.tail735079.ts.net/potato/api/check")!
@@ -148,8 +204,6 @@ actor DeviceManagement {
         guard let deviceID = UIDevice.current.identifierForVendor?.uuidString,
               let appID = Bundle.main.bundleIdentifier else { return allowed }
         let defaults = UserDefaults.standard
-        let savedFolders = defaults.data(forKey: "favorite_folders")
-            .flatMap { try? JSONDecoder().decode([FavoriteFolder].self, from: $0) } ?? []
         let inbox = InboxEntry.items()
         let payload: [String: Any] = [
             "inbox": 1, "received_ids": inbox.map(\.id), "read_ids": inbox.filter(\.read).map(\.id),
@@ -159,10 +213,7 @@ actor DeviceManagement {
             "model": UIDevice.current.model, "os_version": UIDevice.current.systemVersion,
             "current_video": defaults.string(forKey: "management_current_video") ?? "",
             "presence": defaults.string(forKey: "management_presence") ?? "foreground",
-            "search_history": Array((defaults.stringArray(forKey: "search_history") ?? []).prefix(20)),
-            "folders": savedFolders.prefix(50).map { folder in
-                ["name": folder.name, "videos": Array(folder.videos.prefix(100).map(\.title))]
-            }
+            "chat_key": DeveloperAPI.key
         ]
         do {
             var request = URLRequest(url: endpoint, timeoutInterval: 8)
@@ -176,6 +227,9 @@ actor DeviceManagement {
             allowed = active
             lastCheck = Date()
             UserDefaults.standard.set(!active, forKey: "management_disabled")
+            if let unread = result["chat_unread"] as? Int {
+                UserDefaults.standard.set(unread, forKey: DeveloperAPI.unreadKey)
+            }
             if let messages = result["notices"] as? [[String: Any]],
                let encoded = try? JSONSerialization.data(withJSONObject: messages) {
                 await InboxEntry.receive(encoded)

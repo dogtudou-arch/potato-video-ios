@@ -49,6 +49,7 @@ struct HomeView: View {
                                 .foregroundStyle(Theme.ink)
                         }
                         .frame(maxWidth: .infinity)
+                        .overlay(alignment: .trailing) { InboxButton() }
                         .padding(.top, 16)
 
                         HStack(spacing: 10) {
@@ -81,8 +82,6 @@ struct HomeView: View {
                                 .background(Theme.teal, in: RoundedRectangle(cornerRadius: 15))
                         }
                         .buttonStyle(.plain)
-
-                        InboxButton()
 
                         if store.showingResults {
                             resultsSection
@@ -210,62 +209,176 @@ struct HomeView: View {
 
 private struct InboxButton: View {
     @AppStorage(InboxEntry.key) private var saved = Data()
+    @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
     @State private var opened = false
+    @State private var tab = 0
 
     var body: some View {
         let list = InboxEntry.items(saved)
-        let unread = list.filter { !$0.read }
-        Button { opened = true } label: {
-            HStack(spacing: 10) {
-                Image(systemName: unread.isEmpty ? "bell" : "bell.badge.fill")
-                    .foregroundStyle(unread.isEmpty ? Theme.muted : Theme.coral)
-                Text(unread.first?.title ?? "消息与更新").font(.subheadline.weight(.semibold)).lineLimit(1)
-                Spacer()
-                if !unread.isEmpty {
-                    Text("\(unread.count)").font(.caption.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 8).padding(.vertical, 3).background(Theme.coral, in: Capsule())
-                }
-                Image(systemName: "chevron.right").font(.caption)
-            }
-            .foregroundStyle(Theme.ink).padding(.horizontal, 15).frame(minHeight: 46)
-            .background(.white.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
+        let pending = list.filter { !$0.read }.count
+        Button {
+            tab = replies > 0 ? 1 : 0
+            opened = true
+        } label: {
+            Image(systemName: "bell")
+                .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.ink)
+                .frame(width: 42, height: 42).background(.white.opacity(0.85), in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if pending + replies > 0 {
+                        Circle().fill(Color.red).frame(width: 10, height: 10)
+                            .overlay(Circle().stroke(.white, lineWidth: 1.5)).padding(4)
+                    }
+                }.frame(width: 48, height: 48)
         }
+        .accessibilityLabel("推送与开发者对话，共 \(pending + replies) 条未读")
         .buttonStyle(.plain)
         .sheet(isPresented: $opened) {
             NavigationStack {
-                List {
-                    if list.isEmpty { Text("暂无消息").foregroundStyle(.secondary) }
-                    ForEach(list) { item in
-                        NavigationLink {
-                            ScrollView {
-                                VStack(alignment: .leading, spacing: 18) {
-                                    Text(verbatim: item.title).font(.title2.bold())
-                                    Text(verbatim: item.body).textSelection(.enabled)
-                                    if let url = item.downloadURL, let version = item.version {
-                                        Link("下载 IPA · \(version)", destination: url).buttonStyle(.borderedProminent)
-                                        Text("下载后需要签名安装，也可以继续使用当前版本。")
-                                            .font(.footnote).foregroundStyle(.secondary)
-                                    }
-                                }.frame(maxWidth: .infinity, alignment: .leading).padding()
-                            }
-                            .navigationTitle(item.version == nil ? "公告" : "版本更新")
-                            .navigationBarTitleDisplayMode(.inline)
-                            .onAppear { InboxEntry.markRead(item.id) }
-                        } label: {
-                            HStack {
-                                if !item.read { Circle().fill(Theme.coral).frame(width: 8, height: 8) }
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(verbatim: item.title).font(.headline)
-                                    Text(verbatim: item.body).lineLimit(2).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                            }.padding(.vertical, 5)
-                        }
-                    }
+                VStack(spacing: 0) {
+                    Picker("消息类型", selection: $tab) {
+                        Text(pending == 0 ? "推送" : "推送 (\(pending))").tag(0)
+                        Text(replies == 0 ? "与开发者对话" : "与开发者对话 (\(replies))").tag(1)
+                    }.pickerStyle(.segmented).padding()
+                    if tab == 0 { pushes(list) }
+                    else { DeveloperConversation() }
                 }
-                .navigationTitle("消息与更新")
+                .navigationTitle("消息")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { opened = false } } }
-                .refreshable { _ = await DeviceManagement.shared.canUse(force: true) }
             }
+        }
+    }
+
+    private func pushes(_ list: [InboxEntry]) -> some View {
+        List {
+            if list.isEmpty { Text("暂无推送").foregroundStyle(.secondary) }
+            ForEach(list) { item in
+                NavigationLink {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text(verbatim: item.title).font(.title2.bold())
+                            Text(verbatim: item.body).textSelection(.enabled)
+                            if let url = item.downloadURL, let version = item.version {
+                                Link("下载 IPA · \(version)", destination: url).buttonStyle(.borderedProminent)
+                                Text("下载后需要签名安装，也可以继续使用当前版本。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                    }
+                    .navigationTitle(item.version == nil ? "公告" : "版本更新")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .onAppear { InboxEntry.markRead(item.id) }
+                } label: {
+                    HStack {
+                        if !item.read { Circle().fill(Theme.coral).frame(width: 8, height: 8) }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: item.title).font(.headline)
+                            Text(verbatim: item.body).lineLimit(2).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }.padding(.vertical, 5)
+                }
+            }
+        }
+        .refreshable { _ = await DeviceManagement.shared.canUse(force: true) }
+    }
+}
+
+private struct DeveloperConversation: View {
+    @Environment(\.scenePhase) private var phase
+    @AppStorage(DeveloperAPI.unreadKey) private var unread = 0
+    @State private var rows: [ChatEntry] = []
+    @State private var draft = ""
+    @State private var nonce = UUID().uuidString
+    @State private var lastAttempt = ""
+    @State private var busy = false
+    @State private var sending = false
+    @State private var hasMore = false
+    @State private var error = ""
+    @State private var visible = false
+
+    private var trimmed: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var body: some View {
+        VStack(spacing: 10) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        if hasMore {
+                            Button("查看更早消息") { Task { await load(before: rows.first?.id) } }
+                                .disabled(busy)
+                        }
+                        if rows.isEmpty && !busy && error.isEmpty {
+                            Text("有问题或建议？发条消息给开发者吧。")
+                                .font(.subheadline).foregroundStyle(.secondary).padding(.top, 44)
+                        }
+                        ForEach(rows) { row in
+                            let mine = row.sender == "user"
+                            VStack(alignment: mine ? .trailing : .leading, spacing: 5) {
+                                Text((mine ? "我" : "开发者") + " · " + row.time)
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(verbatim: row.text)
+                                    .textSelection(.enabled)
+                                    .foregroundStyle(mine ? Color.white : Color.primary)
+                                    .padding(12)
+                                    .background(mine ? Color(red: 0.03, green: 0.45, blue: 0.4) : Color.secondary.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 16))
+                            }
+                            .padding(mine ? .leading : .trailing, 32)
+                            .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+                            .id(row.id)
+                        }
+                    }.padding()
+                }
+                .onChange(of: rows.last?.id) { id in
+                    if let id { proxy.scrollTo(id, anchor: .bottom) }
+                }
+                .refreshable { await load() }
+            }
+            if !error.isEmpty { Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal) }
+            Divider()
+            HStack(alignment: .bottom) {
+                TextField("给开发者留言", text: $draft, axis: .vertical)
+                    .lineLimit(1...4).textFieldStyle(.roundedBorder).disabled(sending)
+                Button(sending ? "发送中" : "发送") { Task { await load(send: true) } }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || trimmed.isEmpty || trimmed.utf16.count > 1500)
+            }.padding(.horizontal)
+            Text(trimmed.utf16.count > 1500 ? "每条最多 1500 字" : "开发者可看到本机发出的消息并回复。请勿发送密码或验证码。")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal).padding(.bottom, 6)
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+        .task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                await load()
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { break }
+            }
+        }
+    }
+
+    @MainActor private func load(send: Bool = false, before: Int? = nil) async {
+        guard !busy, !send || !trimmed.isEmpty else { return }
+        busy = true
+        sending = send
+        defer { busy = false; sending = false }
+        let value = trimmed
+        if send && lastAttempt != value { lastAttempt = value; nonce = UUID().uuidString }
+        do {
+            let page = try await DeveloperAPI.exchange(text: send ? value : nil, nonce: nonce, before: before)
+            if send { draft = ""; lastAttempt = "" }
+            if before != nil || rows.isEmpty { hasMore = page.has_more }
+            let seen = Set(rows.map(\.id))
+            let added = page.messages.filter { !seen.contains($0.id) }
+            if before != nil { rows.insert(contentsOf: added, at: 0) }
+            else { rows.append(contentsOf: added) }
+            error = ""
+            guard before == nil, visible, phase == .active, !Task.isCancelled else { return }
+            unread = page.unread
+            if page.unread > 0, let end = rows.last?.id {
+                if let ack = try? await DeveloperAPI.exchange(read: end) { unread = ack.unread }
+            }
+        } catch {
+            if !Task.isCancelled { self.error = send ? "发送失败，文字已保留。请稍后重试。" : "连接失败，请下拉刷新。" }
         }
     }
 }
