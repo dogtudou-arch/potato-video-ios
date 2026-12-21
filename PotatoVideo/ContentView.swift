@@ -72,7 +72,10 @@ struct HomeView: View {
                         if store.showingResults {
                             resultsSection
                         } else {
-                            WeeklyCharts(selected: $chartIndex)
+                            WeeklyCharts(selected: $chartIndex) { title in
+                                searchFocused = false
+                                store.search(title)
+                            }
                         }
                     }
                     .padding(.horizontal, 18)
@@ -212,12 +215,12 @@ private struct SettingsScreen: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .disabled(updates).accessibilityHidden(updates)
-        .overlay { if updates { InboxPanel() { updates = false } } }
+        .overlay { if updates { InboxPanel { updates = false } } }
     }
 
     private func row(_ icon: String, _ title: String, _ value: String, _ tint: Color, _ linked: Bool = false) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: icon == "device" ? (UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone") : icon)
+            Image(systemName: icon)
                 .foregroundStyle(tint).frame(width: 34, height: 34)
                 .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             Text(title).font(.body.weight(.medium))

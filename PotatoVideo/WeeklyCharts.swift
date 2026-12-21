@@ -4,6 +4,7 @@ import UIKit
 private struct RankedTitle: Codable, Identifiable {
     let title: String
     let cover: URL
+    let rank: Int
     let score: String?
     var id: String { title + cover.absoluteString }
 }
@@ -16,9 +17,22 @@ private struct Poster: View {
             .aspectRatio(0.7, contentMode: .fit)
             .overlay {
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
-                else { Image(systemName: "film").font(.title2).foregroundStyle(.secondary) }
+                else {
+                    LinearGradient(colors: [Theme.ink, MailStyle.green], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    VStack(spacing: 9) {
+                        Image(systemName: "film").font(.title2)
+                        Text(verbatim: item.title).font(.subheadline.bold()).lineLimit(3).minimumScaleFactor(0.72)
+                            .multilineTextAlignment(.center)
+                    }.foregroundStyle(.white).padding(8)
+                }
             }
             .clipped()
+            .overlay(alignment: .topLeading) {
+                Text(String(format: "%02d", item.rank)).font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white).padding(5)
+                    .background(item.rank <= 3 ? Theme.coral : Theme.ink.opacity(0.84), in: RoundedRectangle(cornerRadius: 7))
+                    .padding(5)
+            }
             .overlay(alignment: .topTrailing) {
                 if let score = item.score {
                     Text("★ " + score).font(.system(size: 11, weight: .bold)).foregroundStyle(.yellow)
@@ -41,8 +55,8 @@ private struct Poster: View {
 }
 
 struct WeeklyCharts: View {
-    @EnvironmentObject private var store: VideoStore
     @Binding var selected: Int
+    let search: (String) -> Void
     @State private var retry = 0
     @State private var rows = [RankedTitle]()
     @State private var loading = true
@@ -75,10 +89,10 @@ struct WeeklyCharts: View {
                     Button("重试") { retry += 1 }.foregroundStyle(MailStyle.green)
                 }.foregroundStyle(Theme.ink)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 93, maximum: 160), spacing: 10)], spacing: 14) {
+            LazyVGrid(columns: UIDevice.current.userInterfaceIdiom == .pad ? [GridItem(.adaptive(minimum: 128, maximum: 168), spacing: 10)] : Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 14) {
                 ForEach(rows) { row in
                     Button {
-                        store.search(row.title)
+                        search(row.title)
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             Poster(item: row)
@@ -119,7 +133,7 @@ struct WeeklyCharts: View {
                           host.hasSuffix(".doubanio.com") || host.hasSuffix(".bdstatic.com"),
                           seen.insert(title).inserted else { return nil }
                     let rating = (entry["rating"] as? NSNumber)?.doubleValue ?? Double(entry["rating"] as? String ?? "") ?? 0
-                    return RankedTitle(title: title, cover: cover, score: rating > 0 ? String(format: "%.1f",rating) : nil)
+                    return RankedTitle(title: title, cover: cover, rank: seen.count, score: rating > 0 ? String(format: "%.1f",rating) : nil)
                 }
                 if result.isEmpty { continue }
                 rows = result
