@@ -39,5 +39,5 @@ if __name__ == '__main__':
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         stream = f'http://127.0.0.1:{server.server_port}/fixture.m3u8'
-        subprocess.run([sys.argv[1], str(media / 'fixture.mp4'), stream], check=True, timeout=120)
+        subprocess.run([sys.argv[1], str(media / 'local.mp4'), stream], check=True, timeout=120)
         server.shutdown()

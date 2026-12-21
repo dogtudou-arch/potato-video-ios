@@ -402,13 +402,6 @@ struct PlayerScreen: View {
 
     @MainActor private func start() async {
         guard UsageWindow.isActive() else { dismiss(); return }
-        guard await DeviceManagement.shared.canUse() else { dismiss(); return }
-        guard !Task.isCancelled else { return }
-        UserDefaults.standard.set(video.title + " · " + episode.name, forKey: "management_current_video")
-        lastManagementPoll = Date()
-        Task { _ = await DeviceManagement.shared.canUse(force: true) }
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        let offset = LocalLibrary.shared.offset(video, episode)
         let source: URL
         if let download {
             guard let url = download.file, url.isFileURL else {
@@ -420,12 +413,28 @@ struct PlayerScreen: View {
         } else {
             source = OfflineLibrary.shared.file(for: video, episode) ?? episode.url
         }
+        // An already enabled device can start its file while verifying with
+        // the server. Never grant a new or disabled installation local access.
+        let enabled = (UserDefaults.standard.object(forKey: "management_disabled") as? Bool) == false
+        if !source.isFileURL || !enabled {
+            guard await DeviceManagement.shared.canUse() else { dismiss(); return }
+        }
+        guard !Task.isCancelled else { return }
+        UserDefaults.standard.set(video.title + " · " + episode.name, forKey: "management_current_video")
+        lastManagementPoll = Date()
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        let offset = LocalLibrary.shared.offset(video, episode)
         localURL = source.isFileURL ? source : nil
         currentTime = offset
         transport.open(source, at: offset)
         controlsVisible = true
         scheduleHide()
         if !rotateInPlace && orientationTask == nil { requestOrientation(.landscape) }
+        let active = await DeviceManagement.shared.canUse(force: true)
+        if !Task.isCancelled && !active {
+            transport.pause()
+            dismiss()
+        }
     }
 
     private func rememberPosition() {
