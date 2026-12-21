@@ -755,7 +755,7 @@ private struct CollectionTile: View {
             .frame(height: 104).clipShape(RoundedRectangle(cornerRadius: 13))
             VStack(alignment: .leading, spacing: 6) {
                 Text(verbatim: title).font(.system(size: 18, weight: .semibold))
-                    .lineLimit(2, reservesSpace: isVideo).multilineTextAlignment(.leading)
+                    .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
                 HStack(spacing: 5) {
                     Text(verbatim: description).font(.system(size: 14)).lineLimit(1)
                     Spacer(minLength: 0)
