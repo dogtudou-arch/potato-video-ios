@@ -34,6 +34,9 @@ struct PlayerScreen: View {
     @State private var playing = true
     @State private var currentTime = 0.0
     @State private var duration = 0.0
+    @State private var lastSaved = Date.distantPast
+    @State private var didPlay = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var seeking = false
     @State private var seekHint: String?
     @State private var waitingAfterSeek = false
@@ -98,6 +101,7 @@ struct PlayerScreen: View {
         .statusBarHidden()
         .task { await start() }
         .onDisappear(perform: stop)
+        .onChange(of: scenePhase) { phase in if phase != .active { rememberPosition() } }
         .onReceive(ticker) { _ in tick() }
     }
 
@@ -262,9 +266,12 @@ struct PlayerScreen: View {
         lastManagementPoll = Date()
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        let item = AVPlayerItem(url: episode.url)
+        let local = OfflineLibrary.shared.file(for: video, episode)
+        let item = AVPlayerItem(url: local ?? episode.url)
         let player = AVPlayer(playerItem: item)
         self.player = player
+        let offset = LocalLibrary.shared.offset(video, episode)
+        if offset > 0 { player.seek(to: CMTime(seconds: offset, preferredTimescale: 600)) }
         player.play()
         playing = true
         controlsVisible = true
@@ -272,7 +279,14 @@ struct PlayerScreen: View {
         requestOrientation(.landscape)
     }
 
+    private func rememberPosition() {
+        guard didPlay, !seeking, let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
+        lastSaved = Date()
+        LocalLibrary.shared.save(video, episode, seconds, duration)
+    }
+
     private func stop() {
+        rememberPosition()
         UserDefaults.standard.removeObject(forKey: "management_current_video")
         Task { _ = await DeviceManagement.shared.canUse(force: true) }
         hideTask?.cancel()
@@ -306,6 +320,10 @@ struct PlayerScreen: View {
         }
         let length = player.currentItem?.duration.seconds ?? 0
         if length.isFinite && length > 0 { duration = length }
+        if player.timeControlStatus == .playing {
+            didPlay = true
+            if Date().timeIntervalSince(lastSaved) > 10 { rememberPosition() }
+        }
         if waitingAfterSeek && player.timeControlStatus == .playing {
             waitingAfterSeek = false
         }

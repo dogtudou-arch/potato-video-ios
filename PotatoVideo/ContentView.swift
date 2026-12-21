@@ -1,6 +1,6 @@
 import SwiftUI
 
-private enum Theme {
+enum Theme {
     static let ink = Color(red: 25 / 255, green: 52 / 255, blue: 59 / 255)
     static let muted = Color(red: 76 / 255, green: 104 / 255, blue: 113 / 255)
     static let coral = Color(red: 1, green: 110 / 255, blue: 88 / 255)
@@ -25,11 +25,8 @@ struct FrostedBackground: View {
 struct HomeView: View {
     @EnvironmentObject private var store: VideoStore
     @State private var inboxOpen = false
-    @State private var editingHistory = false
-    @State private var confirmingDelete = false
+    @State private var chartIndex = 0
     @FocusState private var searchFocused: Bool
-
-    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
     var body: some View {
         NavigationStack {
@@ -63,7 +60,6 @@ struct HomeView: View {
                                 .onChange(of: store.query) { value in
                                     if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         store.clearSearch()
-                                        editingHistory = false
                                     }
                                 }
                             Button("搜索", action: runSearch)
@@ -75,8 +71,8 @@ struct HomeView: View {
 
                         if store.showingResults {
                             resultsSection
-                        } else if !store.history.isEmpty {
-                            historySection
+                        } else {
+                            WeeklyCharts(selected: $chartIndex)
                         }
                     }
                     .padding(.horizontal, 18)
@@ -89,62 +85,6 @@ struct HomeView: View {
                 if inboxOpen { InboxPanel { inboxOpen = false } }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .confirmationDialog("删除全部搜索历史？", isPresented: $confirmingDelete) {
-                Button("全部删除", role: .destructive) {
-                    store.clearHistory()
-                    editingHistory = false
-                }
-            }
-        }
-    }
-
-    private var historySection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("搜索历史")
-                    .font(.system(size: 19, weight: .bold))
-                Spacer()
-                if editingHistory {
-                    Button("全部删除") { confirmingDelete = true }
-                        .foregroundStyle(Theme.muted)
-                    Button("完成") { editingHistory = false }
-                } else {
-                    Button { editingHistory = true } label: {
-                        Image(systemName: "trash")
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("编辑搜索历史")
-                }
-            }
-            .foregroundStyle(Theme.ink)
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                ForEach(store.history, id: \.self) { item in
-                    HStack {
-                        Button {
-                            if !editingHistory {
-                                store.query = item
-                                runSearch()
-                            }
-                        } label: {
-                            Text(item)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        if editingHistory {
-                            Button { store.deleteHistory(item) } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Theme.muted)
-                            }
-                            .accessibilityLabel("删除" + item)
-                        }
-                    }
-                    .font(.system(size: 14))
-                    .foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 10)
-                    .frame(height: 48)
-                }
-            }
         }
     }
 
@@ -155,6 +95,8 @@ struct HomeView: View {
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(Theme.ink)
                 Spacer()
+                Button("返回榜单") { searchFocused = false; store.query = ""; store.clearSearch() }
+                    .font(.subheadline.bold()).foregroundStyle(MailStyle.green)
                 if store.isSearching && !store.results.isEmpty {
                     ProgressView().tint(Theme.coral)
                 }
@@ -203,9 +145,10 @@ struct HomeView: View {
 }
 
 private struct SettingsLink: View {
+    @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
     @AppStorage(InboxEntry.key) private var saved = Data()
     var body: some View {
-        let pending = InboxEntry.items(saved).contains { $0.version != nil && !$0.read }
+        let pending = replies > 0 || InboxEntry.items(saved).contains { !$0.read }
         NavigationLink(destination: SettingsScreen()) {
             Image(systemName: "line.3.horizontal")
                 .font(.system(size: 21, weight: .medium)).foregroundStyle(Theme.ink)
@@ -217,7 +160,7 @@ private struct SettingsLink: View {
                     }
                 }.frame(width: 48, height: 48)
         }
-        .accessibilityLabel(pending ? "设置，有新版本" : "设置").buttonStyle(.plain)
+        .accessibilityLabel(pending ? "设置，有未读消息或更新" : "设置").buttonStyle(.plain)
     }
 }
 
@@ -225,7 +168,9 @@ private struct SettingsScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: VideoStore
     @AppStorage(InboxEntry.key) private var saved = Data()
-    @AppStorage("management_disabled") private var disabled = false
+    @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
+    @ObservedObject private var library = LocalLibrary.shared
+    @ObservedObject private var downloads = OfflineLibrary.shared
     @State private var updates = false
 
     var body: some View {
@@ -248,17 +193,17 @@ private struct SettingsScreen: View {
                             row("star.fill", "我的收藏", "\(total) 部", .orange, true)
                         }
                         Divider().padding(.leading, 62)
-                        Button { updates = true } label: {
-                            row("arrow.down.circle.fill", "版本更新", newVersion.map { "新版本 " + $0 } ?? version, MailStyle.green, true)
+                        NavigationLink(destination: WatchHistory()) {
+                            row("clock.arrow.circlepath", "观看历史", "\(library.recent.count) 部", .blue, true)
                         }
-                    }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
-                    Text("常规状态").font(.subheadline.bold()).foregroundStyle(Theme.muted).padding(.top, 10)
-                    VStack(spacing: 0) {
-                        row("device", "当前平台", UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone", .blue)
                         Divider().padding(.leading, 62)
-                        row("checkmark.shield.fill", "使用状态", disabled ? "已停用" : "已启用", disabled ? .red : MailStyle.green)
+                        NavigationLink(destination: DownloadList()) {
+                            row("arrow.down.to.line", "下载管理", "\(downloads.items.count) 项", .indigo, true)
+                        }
                         Divider().padding(.leading, 62)
-                        row("internaldrive.fill", "收藏存储", "仅本机", Theme.muted)
+                        Button { updates = true } label: {
+                            row("arrow.down.circle.fill", "版本更新", replies > 0 ? "\(replies) 条回复" : (newVersion.map { "新版本 " + $0 } ?? version), MailStyle.green, true)
+                        }
                     }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
                 }
                 .foregroundStyle(Theme.ink).buttonStyle(.plain).padding(18)
@@ -267,7 +212,7 @@ private struct SettingsScreen: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .disabled(updates).accessibilityHidden(updates)
-        .overlay { if updates { InboxPanel(updates: true) { updates = false } } }
+        .overlay { if updates { InboxPanel() { updates = false } } }
     }
 
     private func row(_ icon: String, _ title: String, _ value: String, _ tint: Color, _ linked: Bool = false) -> some View {
@@ -291,7 +236,7 @@ private struct InboxButton: View {
 
     var body: some View {
         let list = InboxEntry.items(saved)
-        let pending = list.filter { $0.version == nil && !$0.read }.count
+        let pending = list.filter { !$0.read }.count
         Button(action: open) {
             Image(systemName: "bell")
                 .font(.system(size: 20, weight: .medium)).foregroundStyle(Theme.ink)
@@ -303,30 +248,29 @@ private struct InboxButton: View {
                     }
                 }.frame(width: 48, height: 48)
         }
-        .accessibilityLabel("推送与开发者对话，共 \(pending + replies) 条未读")
+        .accessibilityLabel("推送、更新与开发者对话，共 \(pending + replies) 条未读")
         .buttonStyle(.plain)
     }
 }
 
-private enum MailStyle {
+enum MailStyle {
     static let green = Color(red: 0, green: 0.46, blue: 0.35)
     static let faint = Color(red: 0.91, green: 0.97, blue: 0.94)
     static let mist = Color(red: 0.94, green: 0.96, blue: 0.955)
 }
 
 private struct InboxPanel: View {
-    var updates = false
     let close: () -> Void
     @AppStorage(InboxEntry.key) private var saved = Data()
     @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
-    @State private var chat = UserDefaults.standard.integer(forKey: DeveloperAPI.unreadKey) > 0
+    @State private var chat = false
     @State private var checking = false
     @State private var status = ""
     @State private var expanded = Set<String>()
     @State private var draft = ""
 
     var body: some View {
-        let entries = InboxEntry.items(saved).filter { ($0.version != nil) == updates }
+        let entries = InboxEntry.items(saved)
         GeometryReader { bounds in
             let compact = bounds.size.height < 440
             ZStack {
@@ -334,7 +278,7 @@ private struct InboxPanel: View {
                     .ignoresSafeArea().onTapGesture { close() }.accessibilityHidden(true)
                 VStack(spacing: compact ? 6 : 15) {
                     HStack {
-                        Text(updates ? "版本更新" : "消息中心").font(.system(size: 19, weight: .bold))
+                        Text("消息与更新").font(.system(size: 19, weight: .bold))
                         Spacer()
                         Button(action: close) {
                             Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
@@ -342,14 +286,12 @@ private struct InboxPanel: View {
                                 .background(MailStyle.mist, in: Circle())
                         }.accessibilityLabel("关闭")
                     }
-                    if !updates {
-                        HStack(spacing: 2) {
-                            segment("推送消息", chatTab: false, unread: entries.filter { !$0.read }.count)
-                            segment("与开发者对话", chatTab: true, unread: replies)
-                        }
-                        .padding(4).background(MailStyle.mist, in: RoundedRectangle(cornerRadius: 13))
+                    HStack(spacing: 2) {
+                        segment("推送与更新", chatTab: false, unread: entries.filter { !$0.read }.count)
+                        segment("与开发者对话", chatTab: true, unread: replies)
                     }
-                    if chat && !updates { DeveloperConversation(draft: $draft, compact: compact) }
+                    .padding(4).background(MailStyle.mist, in: RoundedRectangle(cornerRadius: 13))
+                    if chat { DeveloperConversation(draft: $draft, compact: compact) }
                     else { feed(entries) }
                 }
                 .buttonStyle(.plain).tint(MailStyle.green).foregroundStyle(Theme.ink)
@@ -392,23 +334,21 @@ private struct InboxPanel: View {
         let platform = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if updates {
-                    HStack {
+                HStack {
                         Text("当前版本 · \(platform) \(version)").font(.subheadline)
                         Spacer(minLength: 4)
                         Button(checking ? "检查中…" : "检查新版本") { Task { await refresh() } }
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(MailStyle.green)
                             .padding(.horizontal, 12).padding(.vertical, 10)
                             .background(MailStyle.faint, in: Capsule()).disabled(checking)
-                    }
                 }
                 if !status.isEmpty {
                     Text(status).font(.subheadline).foregroundStyle(Theme.muted)
-                } else if updates && !checking {
+                } else if !checking {
                     Text(entries.contains(where: { $0.version != nil }) ? "有新版本可用" : "暂无可用更新")
                         .font(.subheadline).foregroundStyle(MailStyle.green)
                 }
-                if !updates && entries.isEmpty {
+                if entries.isEmpty {
                     Divider()
                     Text("暂无推送消息").foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity).padding(.vertical, 40)
@@ -417,7 +357,7 @@ private struct InboxPanel: View {
                     if item.version == nil { Divider() }
                     notice(item)
                 }
-                Text(updates ? "更新由你选择安装。" : "搜索记录和收藏只保存在本机。")
+                Text("更新由你选择安装。")
                     .font(.caption).foregroundStyle(Theme.muted).padding(.top, 6)
             }.frame(maxWidth: .infinity, alignment: .leading)
         }.refreshable { await refresh() }
@@ -647,6 +587,7 @@ struct DetailView: View {
     @EnvironmentObject private var store: VideoStore
     @State private var episodes: [Episode] = []
     @State private var selectedEpisode: Episode?
+    @State private var pickingDownloads = false
     @State private var isLoading = true
     @State private var message = ""
     private let columns = [GridItem(.adaptive(minimum: 54, maximum: 54), spacing: 27)]
@@ -675,6 +616,10 @@ struct DetailView: View {
                     if isLoading {
                         ProgressView().tint(Theme.teal)
                     } else if !episodes.isEmpty {
+                        Button { pickingDownloads = true } label: {
+                            Label("下载选集", systemImage: "arrow.down.to.line").font(.headline)
+                                .foregroundStyle(MailStyle.green).padding(12).background(.white.opacity(0.82), in: Capsule())
+                        }
                         Text("选择剧集（\(episodes.count)）")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(Theme.ink)
@@ -702,6 +647,7 @@ struct DetailView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $pickingDownloads) { DownloadPicker(video: video, episodes: episodes) }
         .fullScreenCover(item: $selectedEpisode) { episode in
             PlayerScreen(video: video, episode: episode)
         }

@@ -4,7 +4,6 @@ import Foundation
 @MainActor
 final class VideoStore: ObservableObject {
     @Published var query = ""
-    @Published var history: [String]
     @Published var results: [Video] = []
     @Published var showingResults = false
     @Published var isSearching = false
@@ -12,11 +11,11 @@ final class VideoStore: ObservableObject {
     @Published var folders: [FavoriteFolder]
 
     private var searchTask: Task<Void, Never>?
-    private static let historyKey = "search_history"
     private static let foldersKey = "favorite_folders"
 
     init() {
-        history = Array((UserDefaults.standard.stringArray(forKey: Self.historyKey) ?? []).prefix(20))
+        UserDefaults.standard.removeObject(forKey: "search_history")
+        _ = OfflineLibrary.shared
         if let saved = UserDefaults.standard.data(forKey: Self.foldersKey),
            let decoded = try? JSONDecoder().decode([FavoriteFolder].self, from: saved) {
             folders = decoded
@@ -45,7 +44,6 @@ final class VideoStore: ObservableObject {
             searchMessage = "网络不可用"
             return
         }
-        remember(value)
         searchMessage = "没有找到结果"
         isSearching = true
         searchTask = Task {
@@ -73,16 +71,6 @@ final class VideoStore: ObservableObject {
                 isSearching = false
             }
         }
-    }
-
-    func deleteHistory(_ value: String) {
-        history.removeAll { $0 == value }
-        UserDefaults.standard.set(history, forKey: Self.historyKey)
-    }
-
-    func clearHistory() {
-        history = []
-        UserDefaults.standard.set(history, forKey: Self.historyKey)
     }
 
     @discardableResult
@@ -126,12 +114,4 @@ final class VideoStore: ObservableObject {
         guard let data = try? JSONEncoder().encode(folders) else { return }
         UserDefaults.standard.set(data, forKey: Self.foldersKey)
     }
-
-    private func remember(_ value: String) {
-        history.removeAll { $0 == value }
-        history.insert(value, at: 0)
-        history = Array(history.prefix(20))
-        UserDefaults.standard.set(history, forKey: Self.historyKey)
-    }
-
 }

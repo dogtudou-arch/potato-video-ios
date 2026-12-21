@@ -48,7 +48,7 @@ struct FavoriteFolder: Identifiable, Codable {
     var videos: [Video]
 }
 
-struct Episode: Identifiable, Hashable {
+struct Episode: Identifiable, Hashable, Codable {
     let name: String
     let url: URL
     var id: String { name + "|" + url.absoluteString }
