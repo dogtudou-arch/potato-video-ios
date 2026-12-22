@@ -218,7 +218,6 @@ actor DeviceManagement {
             "device_id": deviceID, "app_id": appID,
             "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown",
             "model": UIDevice.current.model, "os_version": UIDevice.current.systemVersion,
-            "current_video": defaults.string(forKey: "management_current_video") ?? "",
             "presence": defaults.string(forKey: "management_presence") ?? "foreground",
             "chat_key": DeveloperAPI.key
         ]

@@ -15,6 +15,7 @@ final class VideoStore: ObservableObject {
 
     init() {
         UserDefaults.standard.removeObject(forKey: "search_history")
+        UserDefaults.standard.removeObject(forKey: "management_current_video")
         _ = OfflineLibrary.shared
         if let saved = UserDefaults.standard.data(forKey: Self.foldersKey),
            let decoded = try? JSONDecoder().decode([FavoriteFolder].self, from: saved) {

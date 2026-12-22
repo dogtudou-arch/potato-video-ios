@@ -201,6 +201,10 @@ private struct SettingsScreen: View {
                         Button { updates = true } label: {
                             row("arrow.down.circle.fill", "版本更新", hint, MailStyle.green, true)
                         }
+                        Divider().padding(.leading, 62)
+                        NavigationLink(destination: AboutScreen()) {
+                            row("info.circle", "关于软件", "", .teal, true)
+                        }
                     }.background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
                 }
                 .foregroundStyle(Theme.ink).buttonStyle(.plain).padding(18)
@@ -223,6 +227,49 @@ private struct SettingsScreen: View {
             if linked { Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Theme.muted) }
         }
         .padding(.horizontal, 16).frame(minHeight: 66).contentShape(Rectangle())
+    }
+}
+
+private struct AboutScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    private let localData = [
+        "搜索记录", "当前观看内容", "观看历史及播放进度", "个人收藏及收藏内容", "离线下载记录及文件"
+    ]
+
+    var body: some View {
+        ZStack {
+            FrostedBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack {
+                        BackArrow(label: "返回设置") { dismiss() }
+                        Text("关于土豆视频").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    }
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text("本软件基于公开的开源项目进行二次开发和封装，希望自己和身边的朋友能有一个简单、免费的观影工具。")
+                        Text("由于软件具有较高的可移植性，安装包容易被复制和转发。为避免软件被大范围传播，开发者保留必要的设备管理权限，包括设备的启用和停用。")
+                        Divider()
+                        Label("你的观影数据保留在本机", systemImage: "lock.shield")
+                            .font(.headline).foregroundStyle(MailStyle.green)
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(localData, id: \.self) { item in
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text("•").foregroundStyle(MailStyle.green).accessibilityHidden(true)
+                                    Text(item)
+                                }
+                            }
+                        }
+                        Text("以上个人观影数据均不会以任何方式或途径上传到开发者的管理后台。").fontWeight(.medium)
+                    }
+                    .lineSpacing(5).padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.white.opacity(0.93), in: RoundedRectangle(cornerRadius: 20))
+                }
+                .foregroundStyle(Theme.ink).padding(18)
+                .frame(maxWidth: 640).frame(maxWidth: .infinity)
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
     }
 }
 

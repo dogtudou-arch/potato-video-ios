@@ -420,7 +420,6 @@ struct PlayerScreen: View {
             guard await DeviceManagement.shared.canUse() else { dismiss(); return }
         }
         guard !Task.isCancelled else { return }
-        UserDefaults.standard.set(video.title + " · " + episode.name, forKey: "management_current_video")
         lastManagementPoll = Date()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         let offset = LocalLibrary.shared.offset(video, episode)
@@ -446,8 +445,6 @@ struct PlayerScreen: View {
 
     private func stop() {
         rememberPosition()
-        UserDefaults.standard.removeObject(forKey: "management_current_video")
-        Task { _ = await DeviceManagement.shared.canUse(force: true) }
         hideTask?.cancel()
         hintTask?.cancel()
         orientationTask?.cancel()
