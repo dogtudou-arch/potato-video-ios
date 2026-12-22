@@ -168,13 +168,14 @@ private struct SettingsScreen: View {
     @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
     @ObservedObject private var library = LocalLibrary.shared
     @ObservedObject private var downloads = OfflineLibrary.shared
-    @State private var updates = false
+    @State private var panel: SettingsPanel?
+    @State private var draft = ""
 
     var body: some View {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let entries = InboxEntry.items(saved)
         let newVersion = entries.compactMap(\.version).first
-        let unread = entries.filter { !$0.read }.count + replies
+        let unread = entries.filter { !$0.read }.count
         let hint = unread > 0 ? "\(unread) 条未读" : (newVersion.map { "新版本 " + $0 } ?? version)
         let total = Set(store.folders.flatMap { $0.videos.map(\.id) }).count
         ZStack {
@@ -198,8 +199,13 @@ private struct SettingsScreen: View {
                             row("arrow.down.to.line", "下载管理", "\(downloads.items.count) 项", .indigo, true)
                         }
                         Divider().padding(.leading, 62)
-                        Button { updates = true } label: {
+                        Button { panel = .updates } label: {
                             row("arrow.down.circle.fill", "版本更新", hint, MailStyle.green, true)
+                        }
+                        Divider().padding(.leading, 62)
+                        Button { panel = .conversation } label: {
+                            row("bubble.left.and.bubble.right.fill", "与开发者对话",
+                                replies > 0 ? "\(replies) 条未读" : "", .purple, true)
                         }
                         Divider().padding(.leading, 62)
                         NavigationLink(destination: AboutScreen()) {
@@ -212,8 +218,12 @@ private struct SettingsScreen: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .disabled(updates).accessibilityHidden(updates)
-        .overlay { if updates { InboxPanel { updates = false } } }
+        .disabled(panel != nil).accessibilityHidden(panel != nil)
+        .overlay {
+            if let panel {
+                SettingsPanelView(panel: panel, draft: $draft) { self.panel = nil }
+            }
+        }
     }
 
     private func row(_ icon: String, _ title: String, _ value: String, _ tint: Color, _ linked: Bool = false) -> some View {
@@ -260,6 +270,9 @@ private struct AboutScreen: View {
                             }
                         }
                         Text("以上个人观影数据均不会以任何方式或途径上传到开发者的管理后台。").fontWeight(.medium)
+                        Divider()
+                        Text("为避免误停用你的设备，建议你通过「与开发者对话」告知你的姓名或昵称，以及获取本软件的途径，以便开发者核实后将你的设备加入白名单。")
+                            .font(.subheadline).foregroundStyle(Theme.muted)
                     }
                     .lineSpacing(5).padding(20)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -291,18 +304,21 @@ enum MailStyle {
     static let mist = Color(red: 0.94, green: 0.96, blue: 0.955)
 }
 
-private struct InboxPanel: View {
+private enum SettingsPanel: String {
+    case updates = "版本更新"
+    case conversation = "与开发者对话"
+}
+
+private struct SettingsPanelView: View {
+    let panel: SettingsPanel
+    @Binding var draft: String
     let close: () -> Void
     @AppStorage(InboxEntry.key) private var saved = Data()
-    @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
-    @State private var chat = false
     @State private var checking = false
     @State private var status = ""
     @State private var expanded = Set<String>()
-    @State private var draft = ""
 
     var body: some View {
-        let entries = InboxEntry.items(saved)
         GeometryReader { bounds in
             let compact = bounds.size.height < 440
             ZStack {
@@ -310,7 +326,7 @@ private struct InboxPanel: View {
                     .ignoresSafeArea().onTapGesture { close() }.accessibilityHidden(true)
                 VStack(spacing: compact ? 6 : 15) {
                     HStack {
-                        Text("消息与更新").font(.system(size: 19, weight: .bold))
+                        Text(panel.rawValue).font(.system(size: 19, weight: .bold))
                         Spacer()
                         Button(action: close) {
                             Image(systemName: "xmark").font(.system(size: 14, weight: .semibold))
@@ -318,13 +334,12 @@ private struct InboxPanel: View {
                                 .background(MailStyle.mist, in: Circle())
                         }.accessibilityLabel("关闭")
                     }
-                    HStack(spacing: 2) {
-                        segment("推送与更新", chatTab: false, unread: entries.filter { !$0.read }.count)
-                        segment("与开发者对话", chatTab: true, unread: replies)
+                    switch panel {
+                    case .updates:
+                        feed(InboxEntry.items(saved)).task { await refresh() }
+                    case .conversation:
+                        DeveloperConversation(draft: $draft, compact: compact)
                     }
-                    .padding(4).background(MailStyle.mist, in: RoundedRectangle(cornerRadius: 13))
-                    if chat { DeveloperConversation(draft: $draft, compact: compact) }
-                    else { feed(entries) }
                 }
                 .buttonStyle(.plain).tint(MailStyle.green).foregroundStyle(Theme.ink)
                 .padding(compact ? 12 : 20)
@@ -335,30 +350,6 @@ private struct InboxPanel: View {
                 .accessibilityAction(.escape) { close() }
             }.frame(width: bounds.size.width, height: bounds.size.height)
         }
-        .task { await refresh() }
-    }
-
-    private func segment(_ title: String, chatTab: Bool, unread: Int) -> some View {
-        let active = chat == chatTab
-        return Button { chat = chatTab } label: {
-            HStack(spacing: 5) {
-                Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.78)
-                if unread > 0 {
-                    if chatTab {
-                        Text(unread > 99 ? "99+" : "\(unread)").font(.caption2.bold())
-                            .foregroundStyle(.white).padding(.horizontal, 5).padding(.vertical, 1)
-                            .background(Color.red, in: Capsule())
-                    } else { Circle().fill(.red).frame(width: 7, height: 7) }
-                }
-            }
-            .foregroundStyle(active ? MailStyle.green : Theme.muted)
-            .frame(maxWidth: .infinity, minHeight: 40)
-            .background(active ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 10))
-            .shadow(color: .black.opacity(active ? 0.05 : 0), radius: 3, y: 2)
-            .contentShape(Rectangle())
-        }
-        .accessibilityValue(unread == 0 ? "" : "\(unread) 条未读")
-        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private func feed(_ entries: [InboxEntry]) -> some View {
