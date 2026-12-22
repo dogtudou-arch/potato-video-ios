@@ -37,9 +37,9 @@ struct HomeView: View {
                             Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
                             Spacer(minLength: 0)
                             HStack(spacing: 8) {
-                                Image("Dog").resizable().scaledToFit()
-                                    .frame(width: 43, height: 45).frame(width: 52, height: 52)
-                                    .background(.white.opacity(0.7)).clipShape(Circle())
+                                Image("Dog").resizable().scaledToFill()
+                                    .frame(width: 52, height: 52)
+                                    .clipShape(Circle())
                                 Text("土豆视频").font(.system(size: 27, weight: .bold))
                                     .lineLimit(1).minimumScaleFactor(0.65).foregroundStyle(Theme.ink)
                             }
