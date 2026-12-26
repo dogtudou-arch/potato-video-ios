@@ -141,6 +141,17 @@ final class SourcePreparation {
     enum Failure: Error { case unavailable, tooShort, cannotSeek, loadingTimedOut, seekTimedOut }
     private var seekCompleted: Bool?
 
+    // Keep the preroll output alive until the display layer has taken over.
+    // Detaching the last renderer in the middle of a handoff can leave HLS
+    // advancing its clock without producing another frame.
+    static func attach(_ player: AVPlayer?, to layer: AVPlayerLayer) {
+        guard layer.player !== player else { return }
+        layer.player = player
+        if let item = player?.currentItem {
+            for output in item.outputs where output is AVPlayerItemVideoOutput { item.remove(output) }
+        }
+    }
+
     func prepare(_ url: URL, at position: Double) async throws -> AVPlayer {
         try Task.checkCancellation()
         guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
@@ -149,7 +160,6 @@ final class SourcePreparation {
         // Supply a temporary video output so video-only streams can preroll.
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
         item.add(output)
-        defer { item.remove(output) }
         let next = AVPlayer(playerItem: item)
         var committed = false
         defer {

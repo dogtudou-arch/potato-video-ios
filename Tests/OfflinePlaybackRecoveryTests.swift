@@ -101,9 +101,15 @@ struct OfflinePlaybackRecoveryTests {
         // This is a silent test file. A command-line app has no on-screen
         // AVPlayerLayer to consume frames, so attach a real video output.
         let item = player.currentItem!
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
-        item.add(output)
-        defer { item.remove(output) }
+        // The CLI has no display layer. Keep rendering into the same sink
+        // during the handoff and every subsequent pause, seek or rollback.
+        let output: AVPlayerItemVideoOutput
+        if let current = item.outputs.first as? AVPlayerItemVideoOutput {
+            output = current
+        } else {
+            output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+            item.add(output)
+        }
         var first: Double?
         var frames = 0
         for _ in 0..<150 {

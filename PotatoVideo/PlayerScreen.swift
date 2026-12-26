@@ -15,12 +15,12 @@ private struct VideoSurface: UIViewRepresentable {
         let view = Surface()
         view.backgroundColor = .black
         view.playerLayer.videoGravity = .resizeAspect
-        view.playerLayer.player = player
+        SourcePreparation.attach(player, to: view.playerLayer)
         return view
     }
 
     func updateUIView(_ view: Surface, context: Context) {
-        if view.playerLayer.player !== player { view.playerLayer.player = player }
+        SourcePreparation.attach(player, to: view.playerLayer)
     }
 }
 
