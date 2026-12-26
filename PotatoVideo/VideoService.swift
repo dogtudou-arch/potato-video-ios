@@ -415,6 +415,84 @@ struct VideoGroup: Identifiable, Sendable {
         return nil
     }
 
+    // Scoped by the work in the local library. Only unambiguous episode labels
+    // share progress across sources. Trailers and other named extras stay distinct.
+    static func bookmarkKey(_ episode: Episode) -> String {
+        let label = compact(episode.name)
+        guard !label.isEmpty else { return episode.id }
+        if let n = episodeNumber(label) { return "episode:\(n)" }
+        if isMovie(label) { return "movie" }
+        if let part = partOrder(label) { return "part:\(part)" }
+        return "name:" + label
+    }
+
+    // Recompute from the active source. Labels can be in descending order, or
+    // duplicated when a provider includes more than one link for the same episode.
+    static func neighbor(of episode: Episode, in episodes: [Episode], direction: Int) -> Episode? {
+        guard direction == -1 || direction == 1, episodes.count > 1 else { return nil }
+        let items = episodes.compactMap { item -> (episode: Episode, label: String, order: Int?)? in
+            let label = compact(item.name)
+            let range = NSRange(label.startIndex..., in: label)
+            guard bonusLabel.firstMatch(in: label, range: range) == nil else { return nil }
+            return (item, label, episodeOrder(label))
+        }
+        let playable = items.map { $0.episode }
+        guard let index = playable.firstIndex(of: episode) ??
+                matchingEpisode(episode, in: playable).flatMap({ playable.firstIndex(of: $0) }) else { return nil }
+        let current = items[index]
+        if let order = current.order, items.allSatisfy({ $0.order != nil }) {
+            var best: Episode?
+            var distance = Int.max
+            for item in items {
+                guard let candidate = item.order else { continue }
+                let delta = (candidate - order) * direction
+                if delta > 0 && delta < distance {
+                    best = item.episode
+                    distance = delta
+                }
+            }
+            return best
+        }
+
+        // Named and unlabelled episodes keep provider order. If other entries
+        // reveal a descending list, walk that list in the opposite direction.
+        let numbers = items.compactMap { $0.order }
+        let step = (numbers.first ?? 0) > (numbers.last ?? 0) ? -direction : direction
+        let movie = isMovie(current.label)
+        var next = index + step
+        while items.indices.contains(next) {
+            let item = items[next]
+            next += step
+            if item.episode == current.episode || (!current.label.isEmpty && item.label == current.label) { continue }
+            if let order = current.order, item.order == order { continue }
+            if movie && isMovie(item.label) { continue }
+            return item.episode
+        }
+        return nil
+    }
+
+    private static let bonusLabel = try! NSRegularExpression(
+        pattern: "预告|預告|花絮|片花|宣传片|先导片|幕后|彩蛋|抢先看|精彩片段|trailer|teaser|preview"
+    )
+    private static let partLabel = try! NSRegularExpression(
+        pattern: #"^(.*?)[(【\[]?([上中下])(?:集|篇|部|期|半集|半场)?[)】\]]?$"#
+    )
+
+    private static func episodeOrder(_ label: String) -> Int? {
+        if let n = episodeNumber(label) { return n * 4 }
+        if label.count == 8, let date = Int(label) { return date * 4 }
+        return partOrder(label)
+    }
+
+    private static func partOrder(_ label: String) -> Int? {
+        guard let match = partLabel.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)),
+              let prefix = Range(match.range(at: 1), in: label),
+              let part = Range(match.range(at: 2), in: label) else { return nil }
+        let name = String(label[prefix])
+        guard let n = name.isEmpty ? 0 : episodeNumber(name) else { return nil }
+        return n * 4 + (label[part] == "上" ? 1 : label[part] == "中" ? 2 : 3)
+    }
+
     private static func isMovie(_ label: String) -> Bool {
         label.range(of: "^(正片|电影|高清版?|超清|蓝光|hd|bd|480p|720p|1080p|2160p|4k)(国语|粤语|中字|国语中字|高清)?$",
                     options: .regularExpression) != nil

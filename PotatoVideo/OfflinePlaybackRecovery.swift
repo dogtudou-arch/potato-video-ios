@@ -111,13 +111,14 @@ struct OfflinePlaybackRecovery {
         return time
     }
 
-    func finishSwitch(with replacement: AVPlayer? = nil) {
+    func finishSwitch(with replacement: AVPlayer? = nil, playNewEpisode: Bool = false) {
         guard switching else { return }
         if let replacement {
             replacement.volume = player?.volume ?? 1
             replacement.isMuted = player?.isMuted ?? false
             player?.replaceCurrentItem(with: nil)
             player = replacement
+            if playNewEpisode { wantsPlayback = true }
         }
         switching = false
         if playing { player?.play() }

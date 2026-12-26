@@ -711,7 +711,7 @@ struct DetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $pickingDownloads) { DownloadPicker(video: video, episodes: episodes) }
         .fullScreenCover(item: $selectedEpisode) { episode in
-            PlayerScreen(video: video, episode: episode, alternatives: options) { choice, available, all in
+            PlayerScreen(video: video, episode: episode, episodes: episodes, alternatives: options) { choice, available, all in
                 video = choice
                 episodes = available
                 alternatives = all

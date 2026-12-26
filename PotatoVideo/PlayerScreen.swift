@@ -46,9 +46,54 @@ private struct OrientationIcon: Shape {
     }
 }
 
+// Resolve once per selection, not on every playback clock update.
+struct EpisodeQueue {
+    let current: Episode
+    let episodes: [Episode]
+    let previous: Episode?
+    let next: Episode?
+    let localOnly: Bool
+
+    init(_ current: Episode, in episodes: [Episode], localOnly: Bool = false) {
+        self.current = current
+        self.episodes = episodes
+        self.localOnly = localOnly
+        previous = VideoGroup.neighbor(of: current, in: episodes, direction: -1)
+        next = VideoGroup.neighbor(of: current, in: episodes, direction: 1)
+    }
+}
+
+// The movie always occupies the full window. Map the window's cutouts to
+// the rotated controls only, so asymmetric safe areas cannot move the movie.
+struct PlaybackCanvas {
+    let center: CGPoint
+    let size: CGSize
+    let angle: Double
+    let controls: EdgeInsets
+    let landscape: Bool
+
+    init(window: CGSize, safe: EdgeInsets, landscape: Bool) {
+        self.landscape = landscape
+        center = CGPoint(x: window.width / 2, y: window.height / 2)
+        if landscape == (window.width > window.height) {
+            size = window
+            angle = 0
+            controls = safe
+        } else {
+            size = CGSize(width: window.height, height: window.width)
+            angle = landscape ? 90 : -90
+            controls = landscape
+                ? EdgeInsets(top: safe.trailing, leading: safe.top, bottom: safe.leading, trailing: safe.bottom)
+                : EdgeInsets(top: safe.leading, leading: safe.bottom, bottom: safe.trailing, trailing: safe.top)
+        }
+    }
+}
+
 struct PlayerScreen: View {
     @State private var video: Video
-    @State private var episode: Episode
+    @State private var queue: EpisodeQueue
+    private var episode: Episode { queue.current }
+    @State private var episodeTarget: Episode?
     @State private var alternatives: [Video]
     let download: SavedEpisode?
     let onSwitch: (Video, [Episode], [Video]) -> Void
@@ -57,10 +102,10 @@ struct PlayerScreen: View {
     @State private var switchTask: Task<Void, Never>?
     @State private var sourceError: String?
 
-    init(video: Video, episode: Episode, download: SavedEpisode? = nil,
+    init(video: Video, episode: Episode, episodes: [Episode] = [], download: SavedEpisode? = nil,
          alternatives: [Video] = [], onSwitch: @escaping (Video, [Episode], [Video]) -> Void = { _, _, _ in }) {
         _video = State(initialValue: video)
-        _episode = State(initialValue: episode)
+        _queue = State(initialValue: EpisodeQueue(episode, in: episodes, localOnly: download != nil))
         _alternatives = State(initialValue: alternatives)
         self.download = download
         self.onSwitch = onSwitch
@@ -98,81 +143,25 @@ struct PlayerScreen: View {
     private let ticker = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        GeometryReader { geometry in
-            let windowLandscape = geometry.size.width > geometry.size.height
-            let landscape = windowLandscape != rotateInPlace
-            let stage = rotateInPlace ? CGSize(width: geometry.size.height, height: geometry.size.width) : geometry.size
-            ZStack {
-                Color.black.ignoresSafeArea()
-                VideoSurface(player: player)
-                    .frame(width: stage.width, height: stage.height)
-                    .ignoresSafeArea()
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: toggleControls)
-                    .simultaneousGesture(drag(in: stage))
-
-                if controlsVisible {
-                    VStack(spacing: 0) {
-                        topCurtain
-                        Spacer(minLength: 0)
-                        bottomCurtain(landscape: landscape)
+        GeometryReader { safe in
+            GeometryReader { viewport in
+                let window = viewport.size
+                let windowLandscape = window.width > window.height
+                let canvas = PlaybackCanvas(window: window, safe: safe.safeAreaInsets,
+                                            landscape: windowLandscape != rotateInPlace)
+                playbackSurface(canvas)
+                    .onChange(of: windowLandscape) { _ in
+                        orientationTask?.cancel()
+                        orientationTask = nil
+                        rotateInPlace = false
                     }
-                }
-
-                if showLocalHelp && !seeking {
-                    localHelp
-                } else if let seekHint {
-                    Text(seekHint)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 14)
-                        .background(.black.opacity(0.55), in: Capsule())
-                        .allowsHitTesting(false)
-                } else if showSpinner && !seeking {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.25)
-                        .padding(24)
-                        .background(.black.opacity(0.45), in: Circle())
-                        .allowsHitTesting(false)
-                }
-
-                if gestureKind == .brightness || gestureKind == .volume {
-                    HStack {
-                        if gestureKind == .volume { Spacer() }
-                        levelHUD
-                        if gestureKind == .brightness { Spacer() }
-                    }
-                    .padding(.horizontal, 28)
-                    .allowsHitTesting(false)
-                }
-                if pickingSource {
-                    sourceOverlay(in: stage)
-                } else if transport.switching {
-                    Color.black.opacity(0.4)
-                    VStack(spacing: 16) {
-                        ProgressView().tint(.white)
-                        Text("正在切换片源 · " + time(currentTime))
-                        Button("取消") { switchTask?.cancel() }.buttonStyle(.bordered)
-                    }
-                    .foregroundStyle(.white)
-                }
             }
-            .frame(width: stage.width, height: stage.height)
-            .rotationEffect(.degrees(rotateInPlace ? (landscape ? 90 : -90) : 0), anchor: .center)
-            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-            .onChange(of: windowLandscape) { _ in
-                orientationTask?.cancel()
-                orientationTask = nil
-                rotateInPlace = false
-            }
+            .ignoresSafeArea()
         }
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .task { await start() }
-        .alert("未切换片源", isPresented: Binding(get: { sourceError != nil },
+        .alert("切换失败", isPresented: Binding(get: { sourceError != nil },
             set: { if !$0 { sourceError = nil; scheduleHide() } })) {
             Button("好", role: .cancel) {}
         } message: { Text(sourceError ?? "") }
@@ -200,11 +189,76 @@ struct PlayerScreen: View {
             guard let ended = event.object as? AVPlayerItem, ended === player?.currentItem,
                   !seeking, !transport.switching, pendingTarget == nil else { return }
             transport.pause()
+            rememberPosition()
             showLocalHelp = false
             controlsVisible = true
             hideTask?.cancel()
         }
         .onReceive(ticker) { _ in tick() }
+    }
+
+    private func playbackSurface(_ canvas: PlaybackCanvas) -> some View {
+        let stage = canvas.size
+        return VideoSurface(player: player)
+            .frame(width: stage.width, height: stage.height, alignment: .center)
+            .clipped()
+            .overlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggleControls)
+                    .simultaneousGesture(drag(in: stage))
+
+                if controlsVisible {
+                    VStack(spacing: 0) {
+                        topCurtain
+                        Spacer(minLength: 0)
+                        bottomCurtain(landscape: canvas.landscape)
+                    }
+                    .padding(canvas.controls)
+                }
+
+                if showLocalHelp && !seeking {
+                    localHelp.padding(canvas.controls)
+                } else if let seekHint {
+                    Text(seekHint)
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 14)
+                        .background(.black.opacity(0.55), in: Capsule())
+                        .allowsHitTesting(false)
+                } else if showSpinner && !seeking {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.25)
+                        .padding(24)
+                        .background(.black.opacity(0.45), in: Circle())
+                        .allowsHitTesting(false)
+                }
+
+                if gestureKind == .brightness || gestureKind == .volume {
+                    HStack {
+                        if gestureKind == .volume { Spacer() }
+                        levelHUD
+                        if gestureKind == .brightness { Spacer() }
+                    }
+                    .padding(.horizontal, 28)
+                    .allowsHitTesting(false)
+                }
+                if pickingSource {
+                    sourceOverlay(in: stage).padding(canvas.controls)
+                } else if transport.switching {
+                    Color.black.opacity(0.4)
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white)
+                        Text(episodeTarget.map { "正在切换到 " + $0.name } ?? ("正在切换片源 · " + time(currentTime)))
+                        Button("取消") { switchTask?.cancel() }.buttonStyle(.bordered)
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+            .rotationEffect(.degrees(canvas.angle), anchor: .center)
+            .position(canvas.center)
     }
 
     private var topCurtain: some View {
@@ -220,7 +274,7 @@ struct PlayerScreen: View {
                 .font(.system(size: 17, weight: .medium))
                 .lineLimit(1)
             Spacer(minLength: 0)
-            if download == nil && localURL == nil && player != nil {
+            if !queue.localOnly && localURL == nil && player != nil {
                 Button {
                     hideTask?.cancel()
                     pickingSource = true
@@ -254,25 +308,73 @@ struct PlayerScreen: View {
         }
     }
 
+    private func episodeButton(_ target: Episode?, symbol: String, label: String) -> some View {
+        let enabled = target != nil && player != nil && !seeking && pendingTarget == nil && switchTask == nil
+        return Button {
+            if let target { transition(to: video, choices: alternatives, newEpisode: target) }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .medium))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.32)
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+        .accessibilityValue(target?.name ?? "")
+    }
+
     @MainActor private func switchSource(_ choice: Video, _ choices: [Video]) {
-        guard switchTask == nil, let position = transport.beginSwitch() else { return }
-        currentTime = position
+        transition(to: choice, choices: choices, newEpisode: nil)
+    }
+
+    // A source change keeps the exact position and pause state. An explicit
+    // episode change plays the target's own bookmark. Neither replaces the
+    // old player until a new item has loaded and reached the requested time.
+    @MainActor private func transition(to choice: Video, choices: [Video], newEpisode: Episode?) {
+        guard switchTask == nil, !seeking, let oldTime = transport.beginSwitch() else { return }
+        currentTime = oldTime
         hideTask?.cancel()
+        hintTask?.cancel()
+        seekHint = nil
+        episodeTarget = newEpisode
         rememberPosition()
         switchTask = Task { @MainActor in
             defer {
-                transport.finishSwitch() // roll back if the candidate wasn't adopted
+                transport.finishSwitch()
+                episodeTarget = nil
                 switchTask = nil
                 if sourceError == nil && player != nil { scheduleHide() }
             }
             do {
-                let list = try await VideoAPI.episodes(for: choice)
                 try Task.checkCancellation()
-                guard let next = VideoGroup.matchingEpisode(episode, in: list) else {
-                    sourceError = "新片源没有匹配的「\(episode.name)」，已保留原片源和进度。"
-                    return
+                let list: [Episode]
+                let next: Episode
+                let position: Double
+                let url: URL
+                if let newEpisode {
+                    list = queue.episodes
+                    next = newEpisode
+                    position = LocalLibrary.shared.offset(choice, next)
+                    let cached = OfflineLibrary.shared.file(for: choice, next)
+                    if queue.localOnly && cached?.isFileURL != true {
+                        sourceError = "本集的本地文件不可用，已保留当前剧集。"
+                        return
+                    }
+                    url = cached ?? next.url
+                } else {
+                    list = try await VideoAPI.episodes(for: choice)
+                    try Task.checkCancellation()
+                    guard let matched = VideoGroup.matchingEpisode(episode, in: list) else {
+                        sourceError = "新片源没有匹配的「\(episode.name)」，已保留原片源和进度。"
+                        return
+                    }
+                    next = matched
+                    position = oldTime
+                    url = next.url
                 }
-                let candidate = try await SourcePreparation().prepare(next.url, at: position)
+                let candidate = try await SourcePreparation().prepare(url, at: position)
                 try Task.checkCancellation()
                 guard transport.switching, UsageWindow.isActive(),
                       await DeviceManagement.shared.canUse() else {
@@ -281,24 +383,32 @@ struct PlayerScreen: View {
                 }
                 try Task.checkCancellation()
                 let length = candidate.currentItem?.duration.seconds ?? 0
+                queue = EpisodeQueue(next, in: list, localOnly: queue.localOnly)
                 video = choice
-                episode = next
                 alternatives = choices
+                localURL = url.isFileURL ? url : nil
                 duration = length.isFinite && length > 0 ? length : 0
                 lastQuality = 0
                 currentTime = position
                 didPlay = true
-                transport.finishSwitch(with: candidate)
+                recovery.suspend()
+                showSpinner = false
+                showLocalHelp = false
+                transport.finishSwitch(with: candidate, playNewEpisode: newEpisode != nil)
                 LocalLibrary.shared.save(choice, next, position, duration)
                 lastSaved = Date()
-                store.rememberSource(choice, in: VideoGroup.containing(choice, in: choices))
-                onSwitch(choice, list, choices)
+                if newEpisode == nil {
+                    store.rememberSource(choice, in: VideoGroup.containing(choice, in: choices))
+                    onSwitch(choice, list, choices)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
-                if case SourcePreparation.Failure.tooShort = error {
+                if let newEpisode {
+                    sourceError = "无法播放「\(newEpisode.name)」，已保留当前剧集和进度。"
+                } else if case SourcePreparation.Failure.tooShort = error {
                     sourceError = "新片源短于当前进度，已保留原片源。"
                 } else {
-                    sourceError = "新片源无法加载或定位到 \(time(position))，已保留原片源和进度。"
+                    sourceError = "新片源无法加载或定位到 \(time(oldTime))，已保留原片源和进度。"
                 }
             }
         }
@@ -322,7 +432,10 @@ struct PlayerScreen: View {
             })
             .tint(.white)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 0) {
+                if queue.previous != nil || queue.next != nil {
+                    episodeButton(queue.previous, symbol: "backward.end.fill", label: "上一集")
+                }
                 Button {
                     guard player != nil else { return }
                     if showLocalHelp || (localURL != nil && transport.failed) {
@@ -337,11 +450,18 @@ struct PlayerScreen: View {
                     scheduleHide()
                 } label: {
                     Image(systemName: showLocalHelp ? "arrow.clockwise" : (playing ? "pause.fill" : "play.fill"))
-                        .frame(width: 30, height: 32)
+                        .font(.system(size: 20))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(showLocalHelp ? "重试" : (playing ? "暂停" : "播放"))
+                if queue.previous != nil || queue.next != nil {
+                    episodeButton(queue.next, symbol: "forward.end.fill", label: "下一集")
                 }
                 Text(time(currentTime) + " / " + time(duration))
                     .font(.system(size: 13, design: .monospaced))
-                    .lineLimit(1).minimumScaleFactor(0.72)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .padding(.leading, 6)
                 Spacer(minLength: 0)
                 Button {
                     toggleOrientation(landscape: landscape)
@@ -530,13 +650,31 @@ struct PlayerScreen: View {
         localURL = source.isFileURL ? source : nil
         currentTime = offset
         transport.open(source, at: offset)
+        if download != nil || (queue.episodes.isEmpty && source.isFileURL) {
+            // The downloads screen and offline history never fetch a playlist.
+            let local = OfflineLibrary.shared.items.reversed().compactMap { row -> Episode? in
+                guard row.video.id == video.id, row.file?.isFileURL == true else { return nil }
+                return row.episode
+            }
+            queue = EpisodeQueue(episode, in: local, localOnly: true)
+        }
         controlsVisible = true
         scheduleHide()
         if !rotateInPlace && orientationTask == nil { requestOrientation(.landscape) }
+        // History holds a single episode. Begin playback before reloading
+        // its episode list, and discard results if a source switch won the race.
         let active = await DeviceManagement.shared.canUse(force: true)
-        if !Task.isCancelled && !active {
+        guard !Task.isCancelled else { return }
+        if !active {
             transport.pause()
             dismiss()
+            return
+        }
+        let original = video
+        if queue.episodes.isEmpty && !queue.localOnly,
+           let entries = try? await VideoAPI.episodes(for: original),
+           !Task.isCancelled, video.id == original.id, queue.episodes.isEmpty {
+            queue = EpisodeQueue(episode, in: entries)
         }
     }
 

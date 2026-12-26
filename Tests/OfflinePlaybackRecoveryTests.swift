@@ -63,6 +63,20 @@ struct OfflinePlaybackRecoveryTests {
             transport.finishSwitch()
             precondition(transport.player === back)
             await requireMovement(transport, near: rollbackAt)
+
+            // An episode button is an explicit play request even at the
+            // previous episode's end. It must not inherit the outgoing time.
+            transport.pause()
+            _ = transport.beginSwitch()
+            let fresh = try await SourcePreparation().prepare(stream, at: 0)
+            transport.finishSwitch(with: fresh, playNewEpisode: true)
+            precondition(transport.playing && transport.player === fresh)
+            await requireMovement(transport, near: 0)
+            _ = transport.beginSwitch()
+            let returning = try await SourcePreparation().prepare(local, at: rollbackAt)
+            transport.finishSwitch(with: returning, playNewEpisode: true)
+            await requireMovement(transport, near: rollbackAt)
+            print("AVPlayer next and previous episode playback passed")
             transport.close()
             print("AVPlayer source switch / pause / rollback passed")
         } catch { fatalError("Switch error: \(error)") }
