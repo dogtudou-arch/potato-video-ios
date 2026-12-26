@@ -44,11 +44,7 @@ import SwiftUI
     }
 
     private var currentIsSaved: Bool {
-        let key = VideoGroup.bookmarkKey(session.episode)
-        return favorites.folders.contains { folder in
-            let keys = folder.markedEpisodeKeys(for: session.video)
-            return keys.isEmpty ? favorites.contains(session.video, in: folder.id) : keys.contains(key)
-        }
+        favorites.episodeStatus(for: session.video).label(for: session.episode) != nil
     }
 
     private func panelButton(_ mode: EpisodePanelMode, symbol: String) -> some View {

@@ -7,15 +7,17 @@ struct DownloadPicker: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
+            let states = downloads.states(for: video)
             List(episodes) { ep in
-                let item = downloads.item(video, ep)
+                let state = states[VideoGroup.bookmarkKey(ep)]
                 Button { Task { await downloads.enqueue(video, ep) } } label: {
                     HStack {
                         Text(ep.name).foregroundStyle(.primary)
                         Spacer()
-                        Text(item?.verifyOnly == true && item?.path == nil ? "检查本机" : item?.error != nil ? "重试" : item?.status ?? "下载").font(.subheadline)
+                        Text(state?.label ?? "下载").font(.subheadline)
                     }
-                }.disabled(item != nil && item?.error == nil)
+                }
+                .disabled(state?.canSelect == false)
             }
             .navigationTitle("下载选集").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() } }
@@ -28,36 +30,51 @@ struct DownloadList: View {
     @State private var playing: SavedEpisode?
     @State private var deleting: SavedEpisode?
     @State private var cleanup: SavedEpisode?
+    @State private var selecting = false
+    @State private var selected = Set<String>()
+    @State private var pendingRemoval: Set<String>?
+
     var body: some View {
         List {
             if downloads.items.isEmpty {
                 Text("暂无下载，可在影片详情页点击「下载选集」").foregroundStyle(.secondary)
             }
             ForEach(downloads.items) { item in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(item.video.title).font(.headline)
-                    Text(item.episode.name + " · " + item.status).font(.subheadline).foregroundStyle(.secondary)
-                    if item.error == nil && item.path == nil { ProgressView(value: item.progress) }
-                    HStack {
-                        if item.file != nil {
-                            Button("播放") { playing = item }
-                        } else if item.error != nil || item.path != nil {
-                            Button(item.verifyOnly == true ? "检查本机" : "重试") { Task { await downloads.enqueue(item.video, item.episode) } }
-                        }
-                        Spacer()
-                        Button(item.error == nil && item.path == nil ? "取消下载" : "删除", role: .destructive) {
-                            deleting = item
-                        }
-                    }.buttonStyle(.borderless)
-                    if let copies = item.copies, !copies.isEmpty, item.file != nil {
-                        Button("清理重复副本（\(copies.count)）") { cleanup = item }.buttonStyle(.borderless)
-                            .font(.subheadline)
+                if selecting {
+                    selectionRow(item)
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        summary(item)
+                        actions(item)
                     }
-                }.padding(.vertical, 6)
+                    .padding(.vertical, 6)
+                }
             }
         }
         .navigationTitle("下载管理").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar).tint(MailStyle.green)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button(selecting ? "取消" : "选择") {
+                    selected.removeAll()
+                    selecting.toggle()
+                }
+                .disabled(downloads.items.isEmpty)
+            }
+            if selecting {
+                ToolbarItem(placement: .bottomBar) {
+                    Button("删除（\(selected.count)）", role: .destructive) {
+                        pendingRemoval = selected
+                    }
+                    .disabled(selected.isEmpty)
+                    .tint(.red)
+                }
+            }
+        }
+        .onChange(of: downloads.items.map(\.id)) { ids in
+            selected.formIntersection(ids)
+            if ids.isEmpty { selecting = false }
+        }
         .onAppear { downloads.restoreExisting() }
         .alert("清理重复副本？", isPresented: Binding(get: { cleanup != nil }, set: { if !$0 { cleanup = nil } }), presenting: cleanup) { item in
             Button("仅清理重复副本", role: .destructive) { downloads.removeCopies(item) }
@@ -70,6 +87,63 @@ struct DownloadList: View {
             Button("移除", role: .destructive) { downloads.remove(item) }
             Button("返回", role: .cancel) {}
         } message: { item in Text(item.video.title + " · " + item.episode.name + ((item.copies ?? []).isEmpty ? "" : "（含全部副本）")) }
+        .alert("删除已选下载？", isPresented: Binding(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { ids in
+            Button("删除 \(ids.count) 项", role: .destructive) {
+                selected = downloads.remove(ids: ids)
+                selecting = !selected.isEmpty
+            }
+            Button("取消", role: .cancel) {}
+        } message: { ids in
+            Text("已选 \(ids.count) 项。正在下载的任务将取消，本机文件和重复副本将一并删除。")
+        }
         .fullScreenCover(item: $playing) { row in PlayerScreen(video: row.video, episode: row.episode, download: row) }
+    }
+
+    private func selectionRow(_ item: SavedEpisode) -> some View {
+        let checked = selected.contains(item.id)
+        return Button {
+            if !selected.insert(item.id).inserted { selected.remove(item.id) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(checked ? MailStyle.green : Color.secondary)
+                    .accessibilityHidden(true)
+                summary(item)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+    }
+
+    private func summary(_ item: SavedEpisode) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.video.title).font(.headline)
+            Text(item.episode.name + " · " + item.status).font(.subheadline).foregroundStyle(.secondary)
+            if item.error == nil && item.path == nil { ProgressView(value: item.progress) }
+        }
+    }
+
+    @ViewBuilder private func actions(_ item: SavedEpisode) -> some View {
+        HStack {
+            if item.file != nil {
+                Button("播放") { playing = item }
+            } else if item.error != nil || item.path != nil {
+                Button(item.verifyOnly == true ? "检查本机" : "重试") { Task { await downloads.enqueue(item.video, item.episode) } }
+            }
+            Spacer()
+            Button(item.error == nil && item.path == nil ? "取消下载" : "删除", role: .destructive) {
+                deleting = item
+            }
+        }.buttonStyle(.borderless)
+        if let copies = item.copies, !copies.isEmpty, item.file != nil {
+            Button("清理重复副本（\(copies.count)）") { cleanup = item }.buttonStyle(.borderless)
+                .font(.subheadline)
+        }
     }
 }

@@ -19,7 +19,8 @@ struct PlayerEpisodePanel: View {
     @State private var notice: String?
 
     private var folder: FavoriteFolder? {
-        favorites.folders.first { $0.id == folderID } ?? favorites.folders.first
+        let id = folderID ?? favorites.episodeStatus(for: video).preferredFolderID
+        return favorites.folders.first { $0.id == id } ?? favorites.folders.first
     }
 
     private var accent: Color {
@@ -32,28 +33,31 @@ struct PlayerEpisodePanel: View {
         return (list.isEmpty ? [queue.current] : list).filter { seen.insert(VideoGroup.bookmarkKey($0)).inserted }
     }
 
-    // Match the library's per-source download identity. Failed tasks are
-    // selectable so enqueue can check existing files before retrying.
-    private func savedStates() -> [String: String] {
-        var states = [String: String]()
-        if mode == .favorite {
-            for key in folder?.markedEpisodeKeys(for: video) ?? [] { states[key] = "已收藏" }
-        } else {
-            for item in downloads.items where item.video.id == video.id && item.error == nil {
-                states[item.episode.name] = item.status
+    private struct CellStatus {
+        let text: String
+        let locked: Bool
+    }
+
+    private func savedStates(for episodes: [Episode]) -> [String: CellStatus] {
+        if mode == .download {
+            return downloads.states(for: video).mapValues {
+                CellStatus(text: $0.label, locked: !$0.canSelect)
+            }
+        }
+        let saved = favorites.episodeStatus(for: video)
+        var states = [String: CellStatus]()
+        for episode in episodes {
+            if let text = saved.label(for: episode) {
+                states[VideoGroup.bookmarkKey(episode)] = CellStatus(text: text, locked: true)
             }
         }
         return states
     }
 
-    private func itemKey(_ ep: Episode) -> String {
-        mode == .download ? ep.name : VideoGroup.bookmarkKey(ep)
-    }
-
     var body: some View {
         let list = episodes
-        let states = savedStates()
-        let available = list.filter { states[itemKey($0)] == nil }
+        let states = savedStates(for: list)
+        let available = list.filter { states[VideoGroup.bookmarkKey($0)]?.locked != true }
         let chosen = available.filter { selected.contains(VideoGroup.bookmarkKey($0)) }
         VStack(spacing: 10) {
             HStack(spacing: 10) {
@@ -157,14 +161,14 @@ struct PlayerEpisodePanel: View {
         }
     }
 
-    private func grid(_ list: [Episode], states: [String: String]) -> some View {
+    private func grid(_ list: [Episode], states: [String: CellStatus]) -> some View {
         let current = VideoGroup.bookmarkKey(queue.current)
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 80), spacing: 8)], spacing: 9) {
                     ForEach(list) { ep in
                         let key = VideoGroup.bookmarkKey(ep)
-                        cell(ep, current: key == current, status: states[itemKey(ep)])
+                        cell(ep, current: key == current, status: states[key])
                             .id(key)
                     }
                 }
@@ -175,9 +179,10 @@ struct PlayerEpisodePanel: View {
         }
     }
 
-    private func cell(_ ep: Episode, current: Bool, status: String?) -> some View {
+    private func cell(_ ep: Episode, current: Bool, status: CellStatus?) -> some View {
         let key = VideoGroup.bookmarkKey(ep)
-        let chosen = selected.contains(key) && status == nil
+        let locked = status?.locked == true
+        let chosen = selected.contains(key) && !locked
         let name = ep.name.isEmpty ? "正片" : ep.name
         return Button {
             if !selected.insert(key).inserted { selected.remove(key) }
@@ -189,44 +194,50 @@ struct PlayerEpisodePanel: View {
                         .lineLimit(2).minimumScaleFactor(0.75)
                 }
                 if let status {
-                    Text(status).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
+                    Text(status.text).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
+                        .foregroundStyle(chosen ? Color.black.opacity(0.8) : (locked ? accent : Color.orange))
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 46)
             .padding(.horizontal, 3)
-            .foregroundStyle(chosen ? .black : (current ? accent : Color.white.opacity(status == nil ? 0.94 : 0.55)))
+            .foregroundStyle(chosen ? .black : (current ? accent : Color.white.opacity(locked ? 0.68 : 0.94)))
             .background(chosen ? accent : Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 10))
             .overlay {
                 if current && !chosen { RoundedRectangle(cornerRadius: 10).stroke(accent.opacity(0.6)) }
             }
         }
-        .disabled(status != nil)
+        .disabled(locked)
         .accessibilityLabel((current ? "正在播放，" : "") + name)
-        .accessibilityValue(status ?? (chosen ? "已选" : "未选"))
+        .accessibilityValue(chosen ? "已选" : (status?.text ?? "未选"))
     }
 
     private func submit(_ chosen: [Episode]) {
         guard !submitting, !chosen.isEmpty else { return }
         if mode == .favorite {
-            guard let id = folder?.id ?? favorites.createFolder("默认收藏"),
-                  favorites.addEpisodes(chosen, of: video, to: id) else { return }
-            close("已收藏 \(chosen.count) 集")
+            guard let id = folder?.id ?? favorites.createFolder("默认收藏") else { return }
+            let count = favorites.addUnmarkedEpisodes(chosen, of: video, to: id)
+            close(count == 0 ? "已收藏" : "已收藏 \(count) 集")
             return
         }
         submitting = true
         Task { @MainActor in
             defer { submitting = false }
             var added = 0
+            var failed = 0
             for ep in chosen {
-                await downloads.enqueue(video, ep)
-                if let item = downloads.item(video, ep), item.error == nil {
+                if await downloads.enqueue(video, ep) {
                     added += 1
+                } else if let state = downloads.state(for: video, episode: ep),
+                          state.kind == .saved || state.kind == .queued {
+                    continue
+                } else {
+                    failed += 1
                 }
             }
-            if added == chosen.count {
-                close("已加入下载 \(added) 集")
+            if failed == 0 {
+                close(added == 0 ? "已下载或已在队列中" : "已加入下载 \(added) 集")
             } else {
-                notice = downloads.fileError ?? "有 \(chosen.count - added) 集未能加入下载，请在下载管理中查看。"
+                notice = downloads.fileError ?? "有 \(failed) 集未能加入下载，请在下载管理中查看。"
                 downloads.fileError = nil
             }
         }

@@ -18,6 +18,29 @@ struct SavedEpisode: Identifiable, Codable {
     var file: URL? { LocalMedia.shared.file(path) }
 }
 
+// Episode identity is shared with favourites. Keep the original file and task
+// IDs so a different source can detect a download without changing playback.
+struct DownloadEpisodeState {
+    enum Kind: Int { case retry, verify, queued, saved }
+    let row: SavedEpisode
+    let kind: Kind
+    var canSelect: Bool { kind == .retry }
+    var label: String {
+        switch kind {
+        case .saved: return "已下载"
+        case .queued: return row.status
+        case .verify: return "待核验"
+        case .retry: return "失败，可重试"
+        }
+    }
+}
+
+private extension SavedEpisode {
+    var paths: Set<String> {
+        Set([path, pendingPath].compactMap { $0 } + (copies ?? []))
+    }
+}
+
 // Keep the background session's row IDs and relative paths across app upgrades.
 struct DownloadIndex {
     private static let key = "local-downloads-v1"
@@ -42,6 +65,67 @@ struct DownloadIndex {
     func save(_ rows: [SavedEpisode]) {
         guard let data = try? JSONEncoder().encode(rows) else { return }
         defaults.set(data, forKey: Self.key)
+    }
+
+    func states(for video: Video, in rows: [SavedEpisode],
+                only episode: Episode? = nil) -> [String: DownloadEpisodeState] {
+        let wanted = episode.map(VideoGroup.bookmarkKey)
+        var result = [String: DownloadEpisodeState]()
+        var works = [Video: Bool]()
+        for row in rows {
+            let matches = works[row.video] ?? VideoGroup.sameWork(video, row.video)
+            works[row.video] = matches
+            guard matches else { continue }
+            let key = VideoGroup.bookmarkKey(row.episode)
+            guard wanted == nil || key == wanted else { continue }
+            let kind: DownloadEpisodeState.Kind
+            if media.file(row.path) != nil {
+                kind = .saved
+            } else if row.verifyOnly == true {
+                kind = .verify
+            } else if row.error != nil || row.path != nil {
+                kind = .retry
+            } else {
+                kind = .queued
+            }
+            if let existing = result[key] {
+                if existing.kind.rawValue > kind.rawValue { continue }
+                if existing.kind == kind && (existing.row.video.id == video.id || row.video.id != video.id) {
+                    continue
+                }
+            }
+            result[key] = DownloadEpisodeState(row: row, kind: kind)
+        }
+        return result
+    }
+
+    // Snapshot by ID. A progress update or a newly inserted row cannot change
+    // the selection. Only unlink a package after its final reference is gone.
+    func removing(ids: Set<String>, from rows: [SavedEpisode]) -> (remaining: [SavedEpisode], failed: Set<String>) {
+        guard !ids.isEmpty else { return (rows, []) }
+        var references = [String: Int]()
+        var directOwners = [String: String]()
+        for row in rows {
+            for path in row.paths {
+                references[path, default: 0] += 1
+                if path.hasPrefix("Library/Application Support/Offline/" + row.id + ".") {
+                    directOwners[path] = row.id
+                }
+            }
+        }
+        var failed = Set<String>()
+        for row in rows where ids.contains(row.id) {
+            let paths = row.paths
+            do {
+                for path in paths where references[path] == 1 {
+                    try media.deleteFile(path, owner: directOwners[path] ?? row.id)
+                }
+                for path in paths { references[path, default: 0] -= 1 }
+            } catch {
+                failed.insert(row.id)
+            }
+        }
+        return (rows.filter { !ids.contains($0.id) || failed.contains($0.id) }, failed)
     }
 
     // Files used by a different row may be the only valid offline copy of that work.

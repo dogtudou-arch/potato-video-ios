@@ -64,5 +64,114 @@ struct DownloadIndexTests {
         let missing = index.load()[0]
         precondition(missing.path == nil && missing.error == "文件已失效")
         print("Download index passed: local paths, completed HLS, legacy data, shared files and missing files")
+
+        let ready = try package("episode-1", complete: "YES")
+        checkStates(index, video: video, episode: episode, path: ready)
+
+        // Noncontiguous selection: one HLS download, one partial transfer
+        // and an owned MP4. Retained rows can reference files in any field.
+        let shared = try package("shared", complete: "YES")
+        let retainedPending = try package("retained-pending", complete: "NO")
+        let retainedCopy = try package("retained-copy", complete: "YES")
+        let duplicate = try package("duplicate", complete: "YES")
+        let pending = try package("pending", complete: "NO")
+        var first = SavedEpisode(video: video, episode: episode)
+        first.path = ready
+        first.copies = [duplicate, shared, retainedPending, retainedCopy]
+        var keep = row(video, "第2集")
+        keep.path = shared
+        keep.pendingPath = retainedPending
+        keep.copies = [retainedCopy]
+        var partial = row(video, "第3集")
+        partial.pendingPath = pending
+        var failed = row(video, "第4集")
+        failed.error = "下载中断"
+        failed.pendingPath = try package("aborted", complete: "NO")
+        var direct = row(video, "第5集")
+        let file = "Library/Application Support/Offline/" + direct.id + ".mp4"
+        let location = root.appendingPathComponent(file)
+        try fm.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data([0, 1, 2]).write(to: location)
+        direct.path = file
+        var sharedDirect = row(video, "第7集")
+        sharedDirect.path = file
+        let pair = [direct, sharedDirect]
+        let keepDirect = index.removing(ids: [direct.id], from: pair)
+        precondition(keepDirect.remaining.count == 1 && media.file(file) != nil)
+        let batch = [first, keep, partial, failed, direct, sharedDirect]
+        index.save(batch)
+        let unchanged = index.removing(ids: [], from: batch)
+        precondition(unchanged.failed.isEmpty && unchanged.remaining.map(\.id) == batch.map(\.id))
+        let selected = index.removing(ids: [first.id, partial.id, direct.id, sharedDirect.id], from: batch)
+        precondition(selected.failed.isEmpty && selected.remaining.map(\.id) == [keep.id, failed.id])
+        for removed in [ready, duplicate, pending, file] { precondition(media.file(removed) == nil) }
+        for kept in [shared, retainedPending, retainedCopy] { precondition(media.file(kept) != nil) }
+        precondition(media.file(failed.pendingPath) != nil)
+        precondition(index.load().map(\.id) == batch.map(\.id), "The caller owns persistence")
+
+        let errorsOnly = index.removing(ids: [failed.id], from: selected.remaining)
+        precondition(errorsOnly.failed.isEmpty && errorsOnly.remaining.map(\.id) == [keep.id])
+        precondition(media.file(failed.pendingPath) == nil && media.file(shared) != nil)
+        var secondOwner = row(video, "第6集")
+        secondOwner.pendingPath = shared
+        let all = index.removing(ids: [keep.id, secondOwner.id], from: errorsOnly.remaining + [secondOwner])
+        precondition(all.remaining.isEmpty && all.failed.isEmpty)
+        for removed in [shared, retainedPending, retainedCopy] { precondition(media.file(removed) == nil) }
+        print("Download batch removal passed: selection, failed rows, shared assets and complete cleanup")
+    }
+
+    private static func row(_ video: Video, _ label: String) -> SavedEpisode {
+        let url = URL(string: "https://example.invalid/\(UUID().uuidString).m3u8")!
+        return SavedEpisode(video: video, episode: Episode(name: label, url: url))
+    }
+
+    private static func checkStates(_ index: DownloadIndex, video: Video, episode: Episode, path: String) {
+        let alternate = Video(source: Source.all[1], vodID: "other", title: "示 例（2026）",
+                              year: "2026年", remarks: "", version: "")
+        let season = Video(source: Source.all[2], vodID: "second", title: "示例 第二季",
+                           year: "2026", remarks: "", version: "")
+        let remake = Video(source: Source.all[2], vodID: "remake", title: "示例",
+                           year: "2021", remarks: "", version: "")
+        var ready = SavedEpisode(video: video, episode: episode)
+        ready.path = path
+        ready.progress = 1
+        var renamed = row(alternate, "EP001")
+        renamed.error = "下载中断"
+        let active = row(alternate, "第一集")
+        var downloading = row(video, "第2集")
+        downloading.progress = 0.42
+        let waiting = row(video, "第3集")
+        var verify = row(video, "第4集")
+        verify.error = "待核验"
+        verify.verifyOnly = true
+        var failed = row(video, "第5集")
+        failed.error = "下载中断"
+        let key = VideoGroup.bookmarkKey(renamed.episode)
+        precondition(key == VideoGroup.bookmarkKey(episode))
+        for duplicates in [[renamed, ready, active], [ready, active, renamed], [active, renamed, ready]] {
+            let result = index.states(for: alternate, in: duplicates)
+            precondition(result.count == 1 && result[key]?.row.id == ready.id)
+            precondition(result[key]?.label == "已下载" && result[key]?.canSelect == false)
+        }
+
+        let entries = [ready, downloading, waiting, verify, failed, row(season, "第6集"), row(remake, "第7集")]
+        let states = index.states(for: alternate, in: entries)
+        precondition(states.count == 5)
+        for item in [downloading, waiting, verify, failed] {
+            let state = states[VideoGroup.bookmarkKey(item.episode)]
+            precondition(state?.row.id == item.id && state?.canSelect == (item.id == failed.id))
+        }
+        precondition(states[VideoGroup.bookmarkKey(downloading.episode)]?.label == "下载中 42%")
+        precondition(states[VideoGroup.bookmarkKey(waiting.episode)]?.label == "等待下载")
+        precondition(states[VideoGroup.bookmarkKey(verify.episode)]?.label == "待核验")
+        let selected = index.states(for: alternate, in: entries, only: renamed.episode)
+        precondition(selected.count == 1 && selected[key]?.row.id == ready.id)
+        var missing = ready
+        missing.path = "Library/never-created.movpkg"
+        precondition(index.states(for: alternate, in: [missing])[key]?.canSelect == true)
+        precondition(states[VideoGroup.bookmarkKey(row(video, "第1集花絮").episode)] == nil)
+        precondition(index.states(for: season, in: [ready]).isEmpty)
+        precondition(index.states(for: remake, in: [ready]).isEmpty)
+        print("Download states passed: source and label changes, priority, retry, seasons and remakes")
     }
 }

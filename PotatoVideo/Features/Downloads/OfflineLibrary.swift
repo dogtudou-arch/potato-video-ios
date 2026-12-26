@@ -46,38 +46,62 @@ final class OfflineLibrary: NSObject, ObservableObject {
 
     private func persist() { storage.save(items) }
 
-    func item(_ video: Video, _ ep: Episode) -> SavedEpisode? {
-        items.first { $0.video.id == video.id && $0.episode.name == ep.name }
+    func states(for video: Video) -> [String: DownloadEpisodeState] {
+        storage.states(for: video, in: items)
     }
-    func file(for video: Video, _ ep: Episode) -> URL? { item(video, ep)?.file }
 
-    @MainActor func enqueue(_ video: Video, _ ep: Episode) async {
-        guard UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return }
-        if let old = item(video, ep) {
-            guard old.error != nil || (old.path != nil && old.file == nil) else { return }
-            if reconcile(old.id) { return }
-            if old.verifyOnly == true {
-                fileError = "还没有识别到完整的本机文件，未重新下载。请稍后再检查。"
-                return
+    func state(for video: Video, episode: Episode) -> DownloadEpisodeState? {
+        storage.states(for: video, in: items, only: episode)[VideoGroup.bookmarkKey(episode)]
+    }
+
+    // Switching sources should still play the chosen provider. Only download
+    // deduplication spans providers, never the player's offline queue.
+    func file(for video: Video, _ ep: Episode) -> URL? {
+        let key = VideoGroup.bookmarkKey(ep)
+        for row in items where row.video.id == video.id && row.path != nil {
+            if VideoGroup.bookmarkKey(row.episode) == key, let file = row.file { return file }
+        }
+        return nil
+    }
+
+    @MainActor @discardableResult
+    func enqueue(_ video: Video, _ ep: Episode) async -> Bool {
+        guard UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return false }
+        // Recheck after the async permission check. A second tap, another
+        // picker or an earlier retry might already have queued this episode.
+        if let existing = state(for: video, episode: ep) {
+            let old = existing.row
+            switch existing.kind {
+            case .saved, .queued: return false
+            case .verify:
+                if !reconcile(old.id) {
+                    fileError = "还没有识别到完整的本机文件，未重新下载。请稍后再检查。"
+                }
+                return false
+            case .retry:
+                if reconcile(old.id) { return false }
+                if old.video.id == video.id {
+                    remove(old)
+                    guard !items.contains(where: { $0.id == old.id }) else { return false }
+                }
             }
-            remove(old)
-            guard item(video, ep) == nil else { return }
         }
         let row = SavedEpisode(video: video, episode: ep)
         items.insert(row, at: 0)
         let task: URLSessionTask?
         if ep.isPlaylist {
-            if reconcile(row.id) { return }
+            if reconcile(row.id) { return false }
             let config = AVAssetDownloadConfiguration(asset: AVURLAsset(url: ep.url), title: video.title + " " + ep.name)
             task = hls.makeAssetDownloadTask(downloadConfiguration: config)
         } else {
             task = direct.downloadTask(with: ep.url)
         }
-        guard let task else { fail(row.id, "片源不支持下载"); return }
+        guard let task else { fail(row.id, "片源不支持下载"); return false }
         task.taskDescription = row.id
         tasks[row.id] = task
         persist()
         task.resume()
+        return true
     }
 
     @discardableResult
@@ -119,13 +143,20 @@ final class OfflineLibrary: NSObject, ObservableObject {
     }
 
     func remove(_ row: SavedEpisode) {
-        guard let current = items.first(where: { $0.id == row.id }) else { return }
-        tasks.removeValue(forKey: row.id)?.cancel()
-        do {
-            try storage.deleteFiles([current.path].compactMap { $0 } + (current.copies ?? []), owner: current.id, rows: items)
-        } catch { fileError = "无法移除文件，请稍后再试。"; return }
-        items.removeAll { $0.id == row.id }
+        remove(ids: [row.id])
+    }
+
+    @discardableResult
+    func remove(ids: Set<String>) -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        for id in ids { tasks.removeValue(forKey: id)?.cancel() }
+        let deletion = storage.removing(ids: ids, from: items)
+        items = deletion.remaining
         persist()
+        if !deletion.failed.isEmpty {
+            fileError = "有 \(deletion.failed.count) 项未能删除，已保留记录，请稍后重试。"
+        }
+        return deletion.failed
     }
 
     private func fail(_ id: String, _ message: String) {
@@ -175,7 +206,8 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, downloadTask task: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let id = task.taskDescription, let uuid = UUID(uuidString: id),
+        guard let id = task.taskDescription, items.contains(where: { $0.id == id }),
+              let uuid = UUID(uuidString: id),
               let response = task.response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
               !(response.mimeType ?? "").hasPrefix("text/"), response.mimeType != "application/json" else { return }
         do {
