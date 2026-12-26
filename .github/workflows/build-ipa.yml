@@ -14,6 +14,7 @@ jobs:
       - name: Test local playback and segmented seeking with AVPlayer
         run: |
           set -euo pipefail
+          bash Tests/run-video-groups.sh
           swiftc PotatoVideo/OfflinePlaybackRecovery.swift Tests/OfflinePlaybackRecoveryTests.swift -o "$RUNNER_TEMP/check-playback"
           python3 Tests/serve_fixture.py "$RUNNER_TEMP/check-playback"
 

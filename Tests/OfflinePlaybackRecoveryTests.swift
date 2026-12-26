@@ -16,8 +16,56 @@ struct OfflinePlaybackRecoveryTests {
 
         await exercise(URL(fileURLWithPath: CommandLine.arguments[1]))
         if CommandLine.arguments.count > 2 {
-            await exercise(URL(string: CommandLine.arguments[2])!)
+            let stream = URL(string: CommandLine.arguments[2])!
+            await exercise(stream)
+            await switchStreams(local: URL(fileURLWithPath: CommandLine.arguments[1]), stream: stream)
         }
+    }
+
+    @MainActor static func switchStreams(local: URL, stream: URL) async {
+        let transport = PlaybackTransport()
+        transport.open(local, at: 7)
+        await requireMovement(transport, near: 7)
+        let original = transport.player!
+        original.volume = 0.45
+        let first = transport.beginSwitch()!
+        precondition(original.rate == 0 && !transport.playing && first > 6)
+        do {
+            let candidate = try await SourcePreparation().prepare(stream, at: first)
+            precondition(abs(candidate.currentTime().seconds - first) < 1)
+            transport.finishSwitch(with: candidate)
+            precondition(transport.player === candidate && original.currentItem == nil)
+            precondition(abs(candidate.volume - 0.45) < 0.01)
+            await requireMovement(transport, near: first)
+
+            transport.pause()
+            let pausedAt = transport.beginSwitch()!
+            let back = try await SourcePreparation().prepare(local, at: pausedAt)
+            transport.finishSwitch(with: back)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            precondition(back.rate == 0 && !transport.playing)
+            precondition(abs(back.currentTime().seconds - pausedAt) < 1)
+            _ = transport.beginSwitch()
+            do {
+                _ = try await SourcePreparation().prepare(stream, at: 600)
+                fatalError("A stream shorter than the bookmark must not replace playback")
+            } catch SourcePreparation.Failure.tooShort {}
+            transport.finishSwitch()
+            precondition(transport.player === back && back.rate == 0)
+            transport.play()
+            await requireMovement(transport, near: pausedAt)
+
+            let rollbackAt = transport.beginSwitch()!
+            do {
+                _ = try await SourcePreparation().prepare(local.appendingPathExtension("missing"), at: rollbackAt)
+                fatalError("Missing item must fail")
+            } catch SourcePreparation.Failure.unavailable {}
+            transport.finishSwitch()
+            precondition(transport.player === back)
+            await requireMovement(transport, near: rollbackAt)
+            transport.close()
+            print("AVPlayer source switch / pause / rollback passed")
+        } catch { fatalError("Switch error: \(error)") }
     }
 
     @MainActor static func exercise(_ url: URL) async {

@@ -47,9 +47,24 @@ private struct OrientationIcon: Shape {
 }
 
 struct PlayerScreen: View {
-    let video: Video
-    let episode: Episode
-    var download: SavedEpisode?
+    @State private var video: Video
+    @State private var episode: Episode
+    @State private var alternatives: [Video]
+    let download: SavedEpisode?
+    let onSwitch: (Video, [Episode], [Video]) -> Void
+    @EnvironmentObject private var store: VideoStore
+    @State private var pickingSource = false
+    @State private var switchTask: Task<Void, Never>?
+    @State private var sourceError: String?
+
+    init(video: Video, episode: Episode, download: SavedEpisode? = nil,
+         alternatives: [Video] = [], onSwitch: @escaping (Video, [Episode], [Video]) -> Void = { _, _, _ in }) {
+        _video = State(initialValue: video)
+        _episode = State(initialValue: episode)
+        _alternatives = State(initialValue: alternatives)
+        self.download = download
+        self.onSwitch = onSwitch
+    }
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var transport = PlaybackTransport()
@@ -133,6 +148,17 @@ struct PlayerScreen: View {
                     .padding(.horizontal, 28)
                     .allowsHitTesting(false)
                 }
+                if pickingSource {
+                    sourceOverlay(in: stage)
+                } else if transport.switching {
+                    Color.black.opacity(0.4)
+                    VStack(spacing: 16) {
+                        ProgressView().tint(.white)
+                        Text("正在切换片源 · " + time(currentTime))
+                        Button("取消") { switchTask?.cancel() }.buttonStyle(.bordered)
+                    }
+                    .foregroundStyle(.white)
+                }
             }
             .frame(width: stage.width, height: stage.height)
             .rotationEffect(.degrees(rotateInPlace ? (landscape ? 90 : -90) : 0), anchor: .center)
@@ -146,6 +172,10 @@ struct PlayerScreen: View {
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .task { await start() }
+        .alert("未切换片源", isPresented: Binding(get: { sourceError != nil },
+            set: { if !$0 { sourceError = nil; scheduleHide() } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(sourceError ?? "") }
         .onDisappear(perform: stop)
         .onChange(of: scenePhase) { phase in
             recovery.suspend()
@@ -168,7 +198,7 @@ struct PlayerScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
             .receive(on: RunLoop.main)) { event in
             guard let ended = event.object as? AVPlayerItem, ended === player?.currentItem,
-                  !seeking, pendingTarget == nil else { return }
+                  !seeking, !transport.switching, pendingTarget == nil else { return }
             transport.pause()
             showLocalHelp = false
             controlsVisible = true
@@ -190,6 +220,17 @@ struct PlayerScreen: View {
                 .font(.system(size: 17, weight: .medium))
                 .lineLimit(1)
             Spacer(minLength: 0)
+            if download == nil && localURL == nil && player != nil {
+                Button {
+                    hideTask?.cancel()
+                    pickingSource = true
+                } label: {
+                    SourceBadge(video: video)
+                }
+                .buttonStyle(.plain)
+                .disabled(seeking || pendingTarget != nil)
+                .layoutPriority(1)
+            }
             SaveVideoButton(video: video, compact: true, onPicker: { open in
                 if open { hideTask?.cancel() } else { scheduleHide() }
             })
@@ -198,6 +239,69 @@ struct PlayerScreen: View {
         .padding(.horizontal, 12)
         .frame(height: 64)
         .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
+    }
+
+    private func sourceOverlay(in stage: CGSize) -> some View {
+        let dismissPicker = { pickingSource = false; scheduleHide() }
+        return ZStack(alignment: .bottom) {
+            Color.black.opacity(0.42).onTapGesture(perform: dismissPicker)
+            SourceMenu(video: video, options: alternatives + store.results, discover: true,
+                       close: dismissPicker, select: switchSource)
+                .frame(maxWidth: 520)
+                .frame(height: min(stage.height * 0.9, 460))
+                .clipShape(RoundedRectangle(cornerRadius: 22))
+                .padding(.bottom, 6)
+        }
+    }
+
+    @MainActor private func switchSource(_ choice: Video, _ choices: [Video]) {
+        guard switchTask == nil, let position = transport.beginSwitch() else { return }
+        currentTime = position
+        hideTask?.cancel()
+        rememberPosition()
+        switchTask = Task { @MainActor in
+            defer {
+                transport.finishSwitch() // roll back if the candidate wasn't adopted
+                switchTask = nil
+                if sourceError == nil && player != nil { scheduleHide() }
+            }
+            do {
+                let list = try await VideoAPI.episodes(for: choice)
+                try Task.checkCancellation()
+                guard let next = VideoGroup.matchingEpisode(episode, in: list) else {
+                    sourceError = "新片源没有匹配的「\(episode.name)」，已保留原片源和进度。"
+                    return
+                }
+                let candidate = try await SourcePreparation().prepare(next.url, at: position)
+                try Task.checkCancellation()
+                guard transport.switching, UsageWindow.isActive(),
+                      await DeviceManagement.shared.canUse() else {
+                    if !Task.isCancelled { stop(); dismiss() }
+                    return
+                }
+                try Task.checkCancellation()
+                let length = candidate.currentItem?.duration.seconds ?? 0
+                video = choice
+                episode = next
+                alternatives = choices
+                duration = length.isFinite && length > 0 ? length : 0
+                lastQuality = 0
+                currentTime = position
+                didPlay = true
+                transport.finishSwitch(with: candidate)
+                LocalLibrary.shared.save(choice, next, position, duration)
+                lastSaved = Date()
+                store.rememberSource(choice, in: VideoGroup.containing(choice, in: choices))
+                onSwitch(choice, list, choices)
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case SourcePreparation.Failure.tooShort = error {
+                    sourceError = "新片源短于当前进度，已保留原片源。"
+                } else {
+                    sourceError = "新片源无法加载或定位到 \(time(position))，已保留原片源和进度。"
+                }
+            }
+        }
     }
 
     private func bottomCurtain(landscape: Bool) -> some View {
@@ -444,6 +548,7 @@ struct PlayerScreen: View {
     }
 
     private func stop() {
+        switchTask?.cancel()
         rememberPosition()
         hideTask?.cancel()
         hintTask?.cancel()
@@ -468,7 +573,7 @@ struct PlayerScreen: View {
             dismiss()
             return
         }
-        guard let player else { return }
+        guard let player, !transport.switching else { return }
         let seconds = player.currentTime().seconds
         if !seeking, pendingTarget == nil, seconds.isFinite, !transport.failed { currentTime = seconds }
         let length = player.currentItem?.duration.seconds ?? 0

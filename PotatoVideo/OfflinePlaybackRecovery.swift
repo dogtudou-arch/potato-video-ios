@@ -28,7 +28,8 @@ struct OfflinePlaybackRecovery {
     @Published private(set) var interrupted = false
     private var seekTask: Task<Void, Never>?
 
-    var playing: Bool { wantsPlayback && !interrupted }
+    @Published private(set) var switching = false
+    var playing: Bool { wantsPlayback && !interrupted && !switching }
     var failed: Bool { player?.status == .failed || player?.currentItem?.status == .failed }
 
     func open(_ url: URL, at position: Double) {
@@ -49,7 +50,7 @@ struct OfflinePlaybackRecovery {
     func play() {
         interrupted = false
         wantsPlayback = true
-        if pendingTarget == nil { player?.play() }
+        if !switching && pendingTarget == nil { player?.play() }
     }
 
     func pause() {
@@ -63,7 +64,7 @@ struct OfflinePlaybackRecovery {
         guard interrupted else { return }
         interrupted = false
         if !shouldResume { wantsPlayback = false }
-        if wantsPlayback && pendingTarget == nil { player?.play() }
+        if playing && pendingTarget == nil { player?.play() }
     }
 
     func seek(to target: Double, coalesce: Bool = true) {
@@ -96,11 +97,86 @@ struct OfflinePlaybackRecovery {
         }
     }
 
+    // Hold the old item at its actual position until the new stream has
+    // completed a seek. Do not turn a user pause into a play request.
+    func beginSwitch() -> Double? {
+        guard !switching, let player, pendingTarget == nil else { return nil }
+        player.pause()
+        let time = player.currentTime().seconds
+        guard time.isFinite, time >= 0 else {
+            if playing { player.play() }
+            return nil
+        }
+        switching = true
+        return time
+    }
+
+    func finishSwitch(with replacement: AVPlayer? = nil) {
+        guard switching else { return }
+        if let replacement {
+            replacement.volume = player?.volume ?? 1
+            replacement.isMuted = player?.isMuted ?? false
+            player?.replaceCurrentItem(with: nil)
+            player = replacement
+        }
+        switching = false
+        if playing { player?.play() }
+    }
+
     func close() {
+        switching = false
         cancelSeek()
         pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
         interrupted = false
+    }
+}
+
+// AVPlayer can report readyToPlay before a remote seek is complete. Use a
+// separate, paused candidate and a bounded wait. Cancelling a stalled seek
+// must never remove the live player or write a zero to watch history.
+@MainActor
+final class SourcePreparation {
+    enum Failure: Error { case unavailable, tooShort, cannotSeek, timedOut }
+    private var seekCompleted: Bool?
+
+    func prepare(_ url: URL, at position: Double) async throws -> AVPlayer {
+        try Task.checkCancellation()
+        guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
+        let item = AVPlayerItem(url: url)
+        let next = AVPlayer(playerItem: item)
+        var committed = false
+        defer {
+            if !committed {
+                item.cancelPendingSeeks()
+                next.replaceCurrentItem(with: nil)
+            }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 18
+        func waitForItem() async throws {
+            try Task.checkCancellation()
+            if item.status == .failed || next.status == .failed { throw Failure.unavailable }
+            if ProcessInfo.processInfo.systemUptime >= deadline { throw Failure.timedOut }
+            try await Task.sleep(nanoseconds: 80_000_000)
+        }
+        while item.status != .readyToPlay { try await waitForItem() }
+        let length = item.duration.seconds
+        guard !length.isFinite || length > position else { throw Failure.tooShort }
+        if position > 0 {
+            let target = CMTime(seconds: position, preferredTimescale: 600)
+            next.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] ok in
+                Task { @MainActor in self?.seekCompleted = ok }
+            }
+            while seekCompleted == nil { try await waitForItem() }
+            let actual = next.currentTime().seconds
+            guard seekCompleted == true, actual.isFinite, abs(actual - position) <= 1 else {
+                throw Failure.cannotSeek
+            }
+        }
+        try Task.checkCancellation()
+        guard item.status == .readyToPlay, next.status != .failed else { throw Failure.unavailable }
+        committed = true
+        return next
     }
 }

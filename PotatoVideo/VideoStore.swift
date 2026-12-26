@@ -4,7 +4,15 @@ import Foundation
 @MainActor
 final class VideoStore: ObservableObject {
     @Published var query = ""
-    @Published var results: [Video] = []
+    private(set) var results: [Video] = [] {
+        didSet { resultGroups = VideoGroup.group(results) }
+    }
+    @Published private(set) var resultGroups: [VideoGroup] = []
+
+    func rememberSource(_ video: Video, in group: VideoGroup) {
+        group.remember(video)
+        objectWillChange.send()
+    }
     @Published var showingResults = false
     @Published var isSearching = false
     @Published var searchMessage = "没有找到结果"
@@ -99,7 +107,7 @@ final class VideoStore: ObservableObject {
 
     func add(_ video: Video, to folderID: UUID) {
         guard let index = folders.firstIndex(where: { $0.id == folderID }),
-              !folders[index].videos.contains(where: { $0.id == video.id }) else { return }
+              !folders[index].videos.contains(where: { VideoGroup.sameWork($0, video) }) else { return }
         folders[index].videos.append(video)
         saveFolders()
     }
@@ -111,7 +119,7 @@ final class VideoStore: ObservableObject {
     }
 
     func contains(_ video: Video, in folderID: UUID) -> Bool {
-        folders.first(where: { $0.id == folderID })?.videos.contains(where: { $0.id == video.id }) ?? false
+        folders.first(where: { $0.id == folderID })?.videos.contains(where: { VideoGroup.sameWork($0, video) }) ?? false
     }
 
     private func saveFolders() {

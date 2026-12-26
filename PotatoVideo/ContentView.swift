@@ -131,23 +131,30 @@ struct HomeView: View {
                         .background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 16))
                 }
             } else {
-                ForEach(store.results.sorted { $0.title < $1.title }) { video in
-                    NavigationLink(destination: DetailView(video: video)) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(video.title)
-                                .font(.system(size: 16, weight: .medium))
-                            if !video.details.isEmpty {
-                                Text(video.details)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Theme.muted)
+                ForEach(store.resultGroups) { group in
+                    let video = group.preferred
+                    HStack(spacing: 10) {
+                        NavigationLink(destination: DetailView(video: video, alternatives: group.videos)) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(video.title)
+                                    .font(.system(size: 16, weight: .semibold))
+                                if !video.details.isEmpty {
+                                    Text(video.details)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Theme.muted)
+                                }
                             }
+                            .foregroundStyle(Theme.ink)
+                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .foregroundStyle(Theme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                        .background(.white.opacity(0.86), in: RoundedRectangle(cornerRadius: 14))
+                        .buttonStyle(.plain)
+                        SourceButton(video: video, options: group.videos) { selected, _ in
+                            store.rememberSource(selected, in: group)
+                        }
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 15).padding(.vertical, 14)
+                    .background(.white.opacity(0.82), in: RoundedRectangle(cornerRadius: 16))
                 }
             }
         }
@@ -622,8 +629,23 @@ struct SaveVideoButton: View {
 }
 
 struct DetailView: View {
-    let video: Video
-    var returnTitle = "返回搜索结果"
+    @State private var video: Video
+    @State private var requested: Video
+    @State private var alternatives: [Video]
+    let returnTitle: String
+
+    init(video: Video, alternatives: [Video] = [], returnTitle: String = "返回搜索结果") {
+        let selected = alternatives.isEmpty ? VideoGroup.savedChoice(for: video) ?? video : video
+        _video = State(initialValue: selected)
+        _requested = State(initialValue: selected)
+        _alternatives = State(initialValue: alternatives.isEmpty ? [video] : alternatives)
+        self.returnTitle = returnTitle
+    }
+
+    private var options: [Video] {
+        VideoGroup.containing(video, in: alternatives + store.results).videos
+    }
+
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: VideoStore
     @State private var episodes: [Episode] = []
@@ -643,11 +665,18 @@ struct DetailView: View {
                         Text(video.title).font(.title2.bold()).foregroundStyle(Theme.ink)
                             .multilineTextAlignment(.leading)
                     }
-                    let subtitle = [video.year, video.remarks].filter { !$0.isEmpty }.joined(separator: " · ")
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 14))
-                            .foregroundStyle(Theme.muted)
+                    HStack(spacing: 8) {
+                        Text(video.details).font(.system(size: 14)).foregroundStyle(Theme.muted)
+                        Spacer(minLength: 0)
+                        SourceButton(video: video, options: options, discover: true) { selected, choices in
+                            alternatives = choices
+                            requested = selected
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 4)
+                    .background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 15))
+                    if !message.isEmpty {
+                        Text(message).font(.subheadline).foregroundStyle(Theme.ink)
                     }
                     SaveVideoButton(video: video)
                     if isLoading {
@@ -674,10 +703,6 @@ struct DetailView: View {
                                 .accessibilityLabel(episode.name)
                             }
                         }
-                    } else {
-                        Text(message)
-                            .font(.system(size: 15))
-                            .foregroundStyle(Theme.ink)
                     }
                 }
                 .padding(18)
@@ -686,28 +711,36 @@ struct DetailView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $pickingDownloads) { DownloadPicker(video: video, episodes: episodes) }
         .fullScreenCover(item: $selectedEpisode) { episode in
-            PlayerScreen(video: video, episode: episode)
+            PlayerScreen(video: video, episode: episode, alternatives: options) { choice, available, all in
+                video = choice
+                episodes = available
+                alternatives = all
+                message = ""
+                requested = choice
+            }
         }
-        .task {
-            guard await DeviceManagement.shared.canUse() else {
-                isLoading = false
-                message = "此设备已被停用"
-                return
-            }
-            guard UsageWindow.isActive() else {
-                isLoading = false
-                message = "网络不可用"
-                return
-            }
+        .task(id: requested.id) {
+            let target = requested
+            if target.id == video.id && !episodes.isEmpty { isLoading = false; return }
+            isLoading = true
+            message = ""
             do {
-                episodes = try await VideoAPI.episodes(for: video)
-                message = episodes.isEmpty ? "此片源没有可直接播放的地址，请尝试其他影片。" : ""
+                let list = try await VideoAPI.episodes(for: target)
+                try Task.checkCancellation()
+                guard target.id == requested.id else { return }
+                guard !list.isEmpty else { throw VideoAPI.Failure.invalidResponse }
+                if target.id != video.id {
+                    store.rememberSource(target, in: VideoGroup.containing(target, in: options))
+                }
+                video = target
+                episodes = list
             } catch {
-                message = "加载失败，请检查网络或片源"
+                guard !Task.isCancelled, target.id == requested.id else { return }
+                requested = video
+                message = episodes.isEmpty ? "片源加载失败，请尝试切换片源。" : "新片源加载失败，已保留原片源。"
             }
             isLoading = false
         }
-    }
 }
 
 private struct CollectionPage<Items: View>: View {
