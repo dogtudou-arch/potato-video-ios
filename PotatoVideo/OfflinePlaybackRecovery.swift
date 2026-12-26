@@ -138,13 +138,18 @@ struct OfflinePlaybackRecovery {
 // must never remove the live player or write a zero to watch history.
 @MainActor
 final class SourcePreparation {
-    enum Failure: Error { case unavailable, tooShort, cannotSeek, timedOut }
+    enum Failure: Error { case unavailable, tooShort, cannotSeek, loadingTimedOut, seekTimedOut }
     private var seekCompleted: Bool?
 
     func prepare(_ url: URL, at position: Double) async throws -> AVPlayer {
         try Task.checkCancellation()
         guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
         let item = AVPlayerItem(url: url)
+        // This candidate is deliberately detached from the visible layer.
+        // Supply a temporary video output so video-only streams can preroll.
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        item.add(output)
+        defer { item.remove(output) }
         let next = AVPlayer(playerItem: item)
         var committed = false
         defer {
@@ -157,7 +162,9 @@ final class SourcePreparation {
         func waitForItem() async throws {
             try Task.checkCancellation()
             if item.status == .failed || next.status == .failed { throw Failure.unavailable }
-            if ProcessInfo.processInfo.systemUptime >= deadline { throw Failure.timedOut }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                throw item.status == .readyToPlay ? Failure.seekTimedOut : Failure.loadingTimedOut
+            }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
         while item.status != .readyToPlay { try await waitForItem() }
@@ -165,7 +172,8 @@ final class SourcePreparation {
         guard !length.isFinite || length > position else { throw Failure.tooShort }
         if position > 0 {
             let target = CMTime(seconds: position, preferredTimescale: 600)
-            next.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] ok in
+            let tolerance = CMTime(seconds: 0.2, preferredTimescale: 600)
+            next.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] ok in
                 Task { @MainActor in self?.seekCompleted = ok }
             }
             while seekCompleted == nil { try await waitForItem() }
