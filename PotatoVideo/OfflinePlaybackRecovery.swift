@@ -377,7 +377,8 @@ final class SourcePreparation {
         key = target
         preparation = Task { @MainActor [weak self] in
             // Remember a failed attempt until reset instead of retrying on every tick.
-            guard let candidate = try? await SourcePreparation().prepare(url, at: position, preloading: true)
+            let loader = SourcePreparation()
+            guard let candidate = try? await loader.prepare(url, at: position, preloading: true)
             else { return }
             guard !Task.isCancelled, let self, self.key == target else {
                 candidate.replaceCurrentItem(with: nil)

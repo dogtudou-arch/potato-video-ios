@@ -564,27 +564,22 @@ private struct DeveloperConversation: View {
 struct SaveVideoButton: View {
     @EnvironmentObject private var store: VideoStore
     let video: Video
-    var compact = false
-    var onPicker: (Bool) -> Void = { _ in }
     @State private var picking = false
     @State private var creating = false
     @State private var name = ""
 
     var body: some View {
         let saved = store.folders.contains { store.contains(video, in: $0.id) }
-        Button {
-            onPicker(true)
-            picking = true
-        } label: {
+        Button { picking = true } label: {
             Label(saved ? "已收藏" : "加入收藏", systemImage: saved ? "star.fill" : "star")
-                .font(.system(size: compact ? 14 : 16, weight: .semibold))
-                .foregroundStyle(compact && saved ? Color.yellow : Color.white)
-                .frame(maxWidth: compact ? nil : .infinity, minHeight: compact ? 44 : 48)
-                .background(compact ? Color.clear : (saved ? MailStyle.green : Theme.coral), in: RoundedRectangle(cornerRadius: 15))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(saved ? MailStyle.green : Theme.coral, in: RoundedRectangle(cornerRadius: 15))
                 .contentShape(Rectangle())
         }
         .layoutPriority(1)
-        .sheet(isPresented: $picking, onDismiss: { onPicker(false) }) {
+        .sheet(isPresented: $picking) {
             NavigationStack {
                 List {
                     Section {
@@ -633,13 +628,15 @@ struct DetailView: View {
     @State private var requested: Video
     @State private var alternatives: [Video]
     let returnTitle: String
+    private let folderID: UUID?
 
-    init(video: Video, alternatives: [Video] = [], returnTitle: String = "返回搜索结果") {
+    init(video: Video, alternatives: [Video] = [], returnTitle: String = "返回搜索结果", folderID: UUID? = nil) {
         let selected = alternatives.isEmpty ? VideoGroup.savedChoice(for: video) ?? video : video
         _video = State(initialValue: selected)
         _requested = State(initialValue: selected)
         _alternatives = State(initialValue: alternatives.isEmpty ? [video] : alternatives)
         self.returnTitle = returnTitle
+        self.folderID = folderID
     }
 
     private var options: [Video] {
@@ -654,6 +651,48 @@ struct DetailView: View {
     @State private var isLoading = true
     @State private var message = ""
     private let columns = [GridItem(.adaptive(minimum: 54, maximum: 54), spacing: 27)]
+
+    // Resolve the saved labels against the active source, including after a switch.
+    private func markedIndices(for keys: Set<String>) -> [Int] {
+        var remaining = keys
+        return episodes.indices.filter { remaining.remove(VideoGroup.bookmarkKey(episodes[$0])) != nil }
+    }
+
+    @ViewBuilder private var markedEpisodes: some View {
+        if let folderID, let folder = store.folders.first(where: { $0.id == folderID }) {
+            let keys = folder.markedEpisodeKeys(for: video)
+            if !keys.isEmpty {
+                let indices = markedIndices(for: keys)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("已收藏的剧集（\(keys.count)）", systemImage: "star.fill")
+                        .font(.headline).foregroundStyle(MailStyle.green)
+                    if !indices.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(spacing: 10) {
+                                ForEach(indices, id: \.self) { index in
+                                    let episode = episodes[index]
+                                    let title = episode.name.isEmpty ? "第\(index + 1)集" : episode.name
+                                    Button { selectedEpisode = episode } label: {
+                                        Label(title, systemImage: "play.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(MailStyle.green)
+                                            .padding(.horizontal, 14).frame(minHeight: 44)
+                                            .background(.white.opacity(0.88), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("播放" + title)
+                                }
+                            }
+                        }
+                    }
+                    if indices.count < keys.count {
+                        Text("有 \(keys.count - indices.count) 集在当前片源中找不到，可尝试切换片源。")
+                            .font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+        }
+    }
 
     var body: some View {
         ZStack {
@@ -682,6 +721,7 @@ struct DetailView: View {
                     if isLoading {
                         ProgressView().tint(Theme.teal)
                     } else if !episodes.isEmpty {
+                        markedEpisodes
                         Button { pickingDownloads = true } label: {
                             Label("下载选集", systemImage: "arrow.down.to.line").font(.headline)
                                 .foregroundStyle(MailStyle.green).padding(12).background(.white.opacity(0.82), in: Capsule())
@@ -931,11 +971,13 @@ struct FolderView: View {
         CollectionPage(title: folder?.name ?? "收藏", backLabel: "返回我的收藏", empty: videos.isEmpty,
                        editing: $editing, clear: { confirmingClear = true }) {
             ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                let count = folder?.markedEpisodeKeys(for: video).count ?? 0
+                let details = video.details.isEmpty ? video.source.name : video.details
                 EditableTile(tile: CollectionTile(title: video.title,
-                                                description: video.details.isEmpty ? video.source.name : video.details,
+                                                description: count > 0 ? "已收藏 \(count) 集" : details,
                                                 index: index, isVideo: true),
                              editing: editing, remove: { removing = video }) {
-                    DetailView(video: video, returnTitle: "返回收藏列表")
+                    DetailView(video: video, returnTitle: "返回收藏列表", folderID: folderID)
                 }
             }
         }

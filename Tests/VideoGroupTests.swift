@@ -68,6 +68,7 @@ struct VideoGroupTests {
         precondition(match("第1集", ["正片"]) == nil)
         precondition(match("", [""]) == nil && match("1", []) == nil)
         testNeighbors()
+        try! testEpisodeFavorites(original: first, alternate: second, unrelated: otherSeason)
         let safe = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
         for window in [CGSize(width: 393, height: 852), CGSize(width: 852, height: 393),
                        CGSize(width: 1024, height: 1366), CGSize(width: 740, height: 510)] {
@@ -110,6 +111,45 @@ struct VideoGroupTests {
         precondition(finished.position(for: episodes[2]) == 0)
         print("Window centering, rotation, per-episode bookmarks and completion passed")
         print("Video grouping, source preferences, episode matching and navigation passed")
+    }
+
+    private static func testEpisodeFavorites(original: Video, alternate: Video, unrelated: Video) throws {
+        struct OldFolder: Codable {
+            let id: UUID
+            let name: String
+            let videos: [Video]
+        }
+        let legacy = OldFolder(id: UUID(), name: "追剧", videos: [original])
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        let oldData = try encoder.encode([legacy])
+        var folder = try decoder.decode([FavoriteFolder].self, from: oldData)[0]
+        let one = Episode(name: "第1集", url: URL(fileURLWithPath: "/1"))
+        let alias = Episode(name: "EP01", url: URL(fileURLWithPath: "/other/01"))
+        let two = Episode(name: "第2集", url: URL(fileURLWithPath: "/2"))
+        precondition(folder.id == legacy.id && folder.name == legacy.name && folder.videos == [original])
+        precondition(folder.markedEpisodeKeys(for: original).isEmpty)
+        precondition(!folder.addEpisodes([], of: unrelated) && folder.videos == [original])
+        precondition(folder.addEpisodes([alias, alias], of: alternate))
+        precondition(!folder.addEpisodes([one], of: original))
+        precondition(folder.addEpisodes([one, two], of: original))
+        precondition(folder.videos == [original] && folder.markedEpisodeKeys(for: unrelated).isEmpty)
+        let expected = Set([one, two].map(VideoGroup.bookmarkKey))
+        precondition(folder.markedEpisodeKeys(for: alternate) == expected)
+        precondition(folder.addEpisodes([one], of: unrelated))
+        precondition(folder.videos == [original, unrelated])
+
+        let newData = try encoder.encode([folder])
+        let stillReadable = try decoder.decode([OldFolder].self, from: newData)[0]
+        precondition(stillReadable.videos == folder.videos)
+        var restored = try decoder.decode([FavoriteFolder].self, from: newData)[0]
+        precondition(restored.markedEpisodeKeys(for: original) == expected)
+        precondition(restored.markedEpisodeKeys(for: alternate) == expected)
+        restored.removeVideo(original)
+        precondition(restored.videos == [unrelated])
+        precondition(restored.markedEpisodeKeys(for: unrelated) == [VideoGroup.bookmarkKey(one)])
+        restored.videos.append(original)
+        precondition(restored.markedEpisodeKeys(for: alternate).isEmpty)
+        print("Local episode favourites: legacy folders, alternate sources, deduplication, persistence and removal passed")
     }
 
     private static func testNeighbors() {

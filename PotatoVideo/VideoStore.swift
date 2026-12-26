@@ -112,9 +112,17 @@ final class VideoStore: ObservableObject {
         saveFolders()
     }
 
+    @discardableResult
+    func addEpisodes(_ episodes: [Episode], of video: Video, to folderID: UUID) -> Bool {
+        guard let index = folders.firstIndex(where: { $0.id == folderID }),
+              folders[index].addEpisodes(episodes, of: video) else { return false }
+        saveFolders()
+        return true
+    }
+
     func remove(_ video: Video, from folderID: UUID) {
         guard let index = folders.firstIndex(where: { $0.id == folderID }) else { return }
-        folders[index].videos.removeAll { $0.id == video.id }
+        folders[index].removeVideo(video)
         saveFolders()
     }
 
