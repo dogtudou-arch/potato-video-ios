@@ -1,30 +1,5 @@
 import SwiftUI
 
-struct DownloadPicker: View {
-    let video: Video
-    let episodes: [Episode]
-    @ObservedObject private var downloads = OfflineLibrary.shared
-    @Environment(\.dismiss) private var dismiss
-    var body: some View {
-        NavigationStack {
-            let states = downloads.states(for: video)
-            List(episodes) { ep in
-                let state = states[VideoGroup.bookmarkKey(ep)]
-                Button { Task { await downloads.enqueue(video, ep) } } label: {
-                    HStack {
-                        Text(ep.name).foregroundStyle(.primary)
-                        Spacer()
-                        Text(state?.label ?? "下载").font(.subheadline)
-                    }
-                }
-                .disabled(state?.canSelect == false)
-            }
-            .navigationTitle("下载选集").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() } }
-        }.tint(MailStyle.green)
-    }
-}
-
 struct DownloadList: View {
     private enum Page: Hashable { case transfers, completed }
     @ObservedObject private var downloads = OfflineLibrary.shared
@@ -191,7 +166,7 @@ struct DownloadList: View {
         let groups = downloads.transferGroups
         return List {
             if groups.isEmpty {
-                Text("暂无下载任务，可在影片详情页点击「下载选集」")
+                Text("暂无下载任务，播放时点右上角的下载图标选集")
                     .foregroundStyle(.secondary)
             }
             ForEach(groups) { group in

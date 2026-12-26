@@ -52,7 +52,7 @@ private struct CollectionPage<Items: View>: View {
                             .font(.system(size: 34, weight: .medium)).foregroundStyle(MailStyle.green)
                             .frame(width: 76, height: 76).background(.white.opacity(0.78), in: Circle())
                         Text(create == nil ? "还没有收藏的影片" : "还没有收藏").font(.headline)
-                        Text(create == nil ? "在影片详情里点「加入收藏」" : "点右上角的 + 新建收藏")
+                        Text(create == nil ? "播放时点右上角的星标添加收藏" : "点右上角的 + 新建收藏")
                             .font(.subheadline).foregroundStyle(Theme.muted)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

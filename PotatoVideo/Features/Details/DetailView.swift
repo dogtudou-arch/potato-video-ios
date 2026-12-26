@@ -6,7 +6,6 @@ struct DetailView: View {
     @EnvironmentObject private var favorites: FavoritesStore
     @StateObject private var model: DetailViewModel
     @State private var selectedEpisode: Episode?
-    @State private var pickingDownloads = false
     let returnTitle: String
     private let folderID: UUID?
 
@@ -21,7 +20,10 @@ struct DetailView: View {
     private var video: Video { model.video }
     private var episodes: [Episode] { model.episodes }
     private var options: [Video] { model.options(in: store.results) }
-    private let columns = [GridItem(.adaptive(minimum: 54, maximum: 54), spacing: 27)]
+    // Let full rows use the entire content width. A short last row still
+    // starts in the same column as the title and the source selector.
+    private static let gap: CGFloat = 14
+    private let columns = [GridItem(.adaptive(minimum: 56), spacing: DetailView.gap)]
 
     // Resolve the saved labels against the active source, including after a switch.
     private func markedIndices(for keys: Set<String>) -> [Int] {
@@ -87,29 +89,27 @@ struct DetailView: View {
                     if case let .failed(message) = model.phase {
                         Text(message).font(.subheadline).foregroundStyle(Theme.ink)
                     }
-                    SaveVideoButton(video: video)
                     if model.phase == .loading {
                         ProgressView().tint(Theme.teal)
                     } else if !episodes.isEmpty {
                         markedEpisodes
-                        Button { pickingDownloads = true } label: {
-                            Label("下载选集", systemImage: "arrow.down.to.line").font(.headline)
-                                .foregroundStyle(MailStyle.green).padding(12).background(.white.opacity(0.82), in: Capsule())
-                        }
                         Text("选择剧集（\(episodes.count)）")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(Theme.ink)
-                        LazyVGrid(columns: columns, alignment: .leading, spacing: 27) {
+                        LazyVGrid(columns: columns, alignment: .leading, spacing: Self.gap) {
                             ForEach(episodes.indices, id: \.self) { index in
                                 let episode = episodes[index]
                                 Button { selectedEpisode = episode } label: {
                                     Text(String(format: "%02d", index + 1))
                                         .font(.system(size: 17, weight: .bold))
                                         .foregroundStyle(Theme.ink)
-                                        .frame(width: 54, height: 54)
+                                        .lineLimit(1).minimumScaleFactor(0.8)
+                                        .frame(maxWidth: .infinity, minHeight: 54)
+                                        .contentShape(Rectangle())
                                         .background(.white.opacity(0.74), in: RoundedRectangle(cornerRadius: 9))
                                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(.white.opacity(0.7)))
                                 }
+                                .buttonStyle(.plain)
                                 .accessibilityLabel(episode.name)
                             }
                         }
@@ -119,7 +119,6 @@ struct DetailView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $pickingDownloads) { DownloadPicker(video: video, episodes: episodes) }
         .fullScreenCover(item: $selectedEpisode) { episode in
             PlayerScreen(video: video, episode: episode, episodes: episodes, alternatives: options) { choice, available, all in
                 model.applyPlaybackSource(choice, episodes: available, choices: all)
