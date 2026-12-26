@@ -59,7 +59,10 @@ struct DownloadIndexTests {
         precondition(bytes(fragmentDir) == 11 && bytes(oldDir) == 28 && bytes(complete) == nil)
         precondition(bytes(fragmentDir, since: Date().addingTimeInterval(60)) == nil)
         let newest = media.transferSamples(for: [playlist], since: [:], knownPaths: [:])[playlist]?.bytes
-        precondition(newest == 28 || newest == 11 || newest == nil) // creation dates can tie
+        let fixture = root.appendingPathComponent(folder)
+        let canonical = media.relative(fixture) ?? "missing"
+        precondition(newest == 28 || newest == 11 || newest == nil)
+        precondition(canonical == String(folder.dropLast()), "Incorrectly resolved package folder: \(canonical)")
         precondition(media.transferSamples(for: ["unrelated"], since: [:], knownPaths: [:]).isEmpty)
         print("HLS samples passed: correct package, partial fragments, old attempts, symlinks")
         precondition(media.completedPackages()[playlist] == [complete])

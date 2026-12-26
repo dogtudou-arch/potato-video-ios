@@ -64,16 +64,17 @@ struct LocalMedia {
     private func packages() -> [URL] {
         let fm = FileManager.default
         let root = home.appendingPathComponent("Library", isDirectory: true)
-        guard root.resolvingSymlinksInPath().path == root.path else { return [] }
         var result = [URL]()
+        // Resolving a URL can change /var to /private/var on Apple systems.
+        // Compare canonical locations via relative(_:) instead of raw paths.
         let folders = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for folder in folders where folder.lastPathComponent.hasPrefix("com.apple.UserManagedAssets") {
-            guard folder.resolvingSymlinksInPath().path == folder.path else { continue }
-            let keys: Set<URLResourceKey> = [.creationDateKey, .isDirectoryKey, .isSymbolicLinkKey]
-            let contents = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))) ?? []
-            result += contents.filter { url in
-                guard url.pathExtension == "movpkg", let values = try? url.resourceValues(forKeys: keys) else { return false }
-                return values.isDirectory == true && values.isSymbolicLink == false
+            guard relative(folder) == "Library/" + folder.lastPathComponent else { continue }
+            let contents = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            for url in contents where url.pathExtension == "movpkg" {
+                let path = "Library/" + folder.lastPathComponent + "/" + url.lastPathComponent
+                guard relative(url) == path else { continue }
+                result.append(url)
             }
         }
         return result
