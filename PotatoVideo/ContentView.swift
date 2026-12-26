@@ -53,9 +53,27 @@ struct HomeView: View {
                                 .focused($searchFocused)
                                 .submitLabel(.search)
                                 .onSubmit(runSearch)
-                                .padding(.horizontal, 15)
+                                .padding(.leading, 15)
+                                .padding(.trailing, store.query.isEmpty ? 15 : 48)
                                 .frame(height: 54)
                                 .background(.white.opacity(0.86), in: RoundedRectangle(cornerRadius: 18))
+                                .overlay(alignment: .trailing) {
+                                    if !store.query.isEmpty {
+                                        Button {
+                                            store.query = ""
+                                            searchFocused = true
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: 19))
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, Color(white: 0.6))
+                                                .frame(width: 48, height: 54)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("清空搜索内容")
+                                    }
+                                }
                                 .onChange(of: store.query) { value in
                                     if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                         store.clearSearch()

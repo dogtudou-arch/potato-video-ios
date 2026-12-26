@@ -29,6 +29,7 @@ final class VideoStore: ObservableObject {
     func clearSearch() {
         searchTask?.cancel()
         searchTask = nil
+        results = []
         showingResults = false
         isSearching = false
     }
@@ -48,7 +49,9 @@ final class VideoStore: ObservableObject {
         searchMessage = "没有找到结果"
         isSearching = true
         searchTask = Task {
-            guard await DeviceManagement.shared.canUse() else {
+            let canUse = await DeviceManagement.shared.canUse()
+            guard !Task.isCancelled else { return }
+            guard canUse else {
                 searchMessage = "此设备已被停用"
                 isSearching = false
                 return
