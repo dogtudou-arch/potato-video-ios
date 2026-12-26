@@ -12,7 +12,7 @@ enum EpisodePanelMode {
 /// of the lifetime of a SwiftUI view value and cancel them when leaving.
 @MainActor final class PlayerPresentation: ObservableObject {
     enum Overlay: Equatable {
-        case sources
+        case sources, playlist, settings, speed
         case episodes(EpisodePanelMode)
     }
 
@@ -25,6 +25,7 @@ enum EpisodePanelMode {
     private var hintTask: Task<Void, Never>?
     private var switchDelay: Task<Void, Never>?
 
+    var showingSidePanel: Bool { overlay != nil && !pickingSource }
     var pickingSource: Bool { overlay == .sources }
     var panel: EpisodePanelMode? {
         if case .episodes(let mode) = overlay { return mode }

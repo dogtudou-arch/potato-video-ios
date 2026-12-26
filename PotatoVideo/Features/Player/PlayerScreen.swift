@@ -103,9 +103,9 @@ import UIKit
                     .gesture(TapGesture(count: 2).onEnded { session.togglePlayback() }
                         .exclusively(before: TapGesture().onEnded { session.presentation.toggle(playing: session.playing) }))
                     .simultaneousGesture(drag(in: stage))
-                    .allowsHitTesting(session.presentation.panel == nil && !session.presentation.pickingSource && !session.transport.switching)
+                    .allowsHitTesting(session.presentation.overlay == nil && !session.transport.switching)
 
-                if session.presentation.controlsVisible && session.presentation.panel == nil {
+                if session.presentation.controlsVisible && session.presentation.overlay == nil {
                     PlayerControls(session: session, landscape: canvas.landscape, rotating: orientationTask != nil) {
                         toggleOrientation(landscape: canvas.landscape)
                     }
@@ -153,17 +153,13 @@ import UIKit
                     .allowsHitTesting(false)
                 }
                 ZStack(alignment: .trailing) {
-                    if let panel = session.presentation.panel {
+                    if let panel = session.presentation.overlay, session.presentation.showingSidePanel {
                         let overlayID = session.presentation.overlayID
                         Color.black.opacity(0.24)
                             .contentShape(Rectangle())
                             .onTapGesture { closePanel() }
                             .transition(.opacity)
-                        PlayerEpisodePanel(mode: panel, video: session.video, queue: session.queue,
-                                           safe: canvas.controls) { message in
-                            // A queued download may finish after another picker has opened.
-                            if session.presentation.overlayID == overlayID { closePanel(message) }
-                        }
+                        sidePanel(panel, safe: canvas.controls, id: overlayID)
                             .frame(width: min(stage.width * 0.9, 334 + canvas.controls.trailing),
                                    height: stage.height)
                             .transition(reduceMotion ? .opacity : .move(edge: .trailing))
@@ -188,6 +184,24 @@ import UIKit
             .allowsHitTesting(!session.transport.switching || session.presentation.showSwitchOverlay)
             .rotationEffect(.degrees(canvas.angle), anchor: .center)
             .position(canvas.center)
+    }
+
+    @ViewBuilder private func sidePanel(_ panel: PlayerPresentation.Overlay, safe: EdgeInsets, id: UUID) -> some View {
+        let dismissPanel = { if session.presentation.overlayID == id { closePanel() } }
+        switch panel {
+        case .playlist:
+            PlayingEpisodesPanel(session: session, safe: safe, close: dismissPanel)
+        case .settings:
+            PlayerSettingsPanel(session: session, safe: safe, close: dismissPanel)
+        case .speed:
+            PlaybackSpeedPanel(session: session, safe: safe, close: dismissPanel)
+        case .episodes(let mode):
+            PlayerEpisodePanel(mode: mode, video: session.video, queue: session.queue, safe: safe) { message in
+                if session.presentation.overlayID == id { closePanel(message) }
+            }
+        case .sources:
+            EmptyView()
+        }
     }
 
     private func closePanel(_ message: String? = nil) {

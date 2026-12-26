@@ -7,6 +7,23 @@ import Combine
     let transport = PlaybackTransport()
     let presentation = PlayerPresentation()
     let services: PlaybackServices
+    let preferences: UserDefaults
+    let trimKey: String
+    @Published var trim: EpisodeTrim
+    @Published var autoplayEnabled: Bool {
+        didSet {
+            preferences.set(autoplayEnabled, forKey: Option.autoplay)
+            if !autoplayEnabled {
+                pendingAutoplay = nil
+                transport.nextBuffer.reset()
+            }
+        }
+    }
+    @Published var sleepMinutes = 0
+    @Published var sleepDeadline: Date?
+    var needsIntroCheck = false
+    var ignoreOutro = false
+    var reachedEnd = false
     private var observers = Set<AnyCancellable>()
     private var accessTask: Task<Void, Never>?
     private var lastManagementPoll = Date.distantPast
@@ -40,11 +57,23 @@ import Combine
     var playing: Bool { transport.playing }
     var pendingTarget: Double? { transport.pendingTarget }
 
-    init(video: Video, queue: EpisodeQueue, alternatives: [Video], services: PlaybackServices) {
+    init(video: Video, queue: EpisodeQueue, alternatives: [Video], services: PlaybackServices,
+         preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        let key = "player.skip-v1." + VideoGroup.containing(video, in: []).id
+        trimKey = key
+        let values = preferences.array(forKey: key) as? [Int] ?? []
+        if values.count == 2 && values.allSatisfy({ (0...300).contains($0) }) {
+            trim = EpisodeTrim(intro: values[0], outro: values[1])
+        } else {
+            trim = EpisodeTrim()
+        }
+        autoplayEnabled = preferences.object(forKey: Option.autoplay) as? Bool ?? true
         self.video = video
         self.queue = queue
         self.alternatives = alternatives
         self.services = services
+        transport.setSpeed(preferences.float(forKey: Option.speed))
         transport.objectWillChange.merge(with: presentation.objectWillChange)
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &observers)
@@ -56,7 +85,7 @@ import Combine
         recovery.suspend()
         streamRecovery.suspend()
         if active {
-            resumeAfterSuspension()
+            if !expireSleepIfNeeded() { resumeAfterSuspension() }
         } else {
             pendingAutoplay = nil
             showSpinner = false
@@ -143,7 +172,8 @@ import Combine
         let offset = services.offset(video, episode)
         localURL = source.isFileURL ? source : nil
         currentTime = offset
-        transport.open(source, at: offset)
+        needsIntroCheck = trim.intro > 0
+        transport.open(source, at: offset, trim: trim)
         if queue.localOnly || (queue.episodes.isEmpty && source.isFileURL) {
             queue = EpisodeQueue(episode, in: services.localEpisodes(video), localOnly: true)
         }
@@ -164,15 +194,16 @@ import Combine
             let entries = (try? await services.episodes(original)) ?? []
             guard !Task.isCancelled, !stopped, video.id == original.id, queue.episodes.isEmpty else { return }
             queue = EpisodeQueue(episode, in: entries)
+            if reachedEnd && duration > 0 { services.save(video, episode, duration, duration, queue.autoplayNext) }
             playNextIfReady()
         }
     }
 
     func rememberPosition() {
-        guard didPlay, !seeking, pendingTarget == nil, !showLocalHelp, !transport.failed,
+        guard didPlay, !reachedEnd, !seeking, pendingTarget == nil, !showLocalHelp, !transport.failed,
               let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
         lastSaved = Date()
-        services.save(video, episode, seconds, duration)
+        services.save(video, episode, seconds, duration, queue.autoplayNext)
     }
 
     func stop() {
@@ -197,11 +228,13 @@ import Combine
             }
         }
         guard services.isActive() else { requestDismissal(); return }
-        guard !transport.switching else { return }
+        guard !expireSleepIfNeeded(), !transport.switching else { return }
         let seconds = player.currentTime().seconds
         if !seeking, pendingTarget == nil, seconds.isFinite, !transport.failed { currentTime = seconds }
         let length = player.currentItem?.duration.seconds ?? 0
         if length.isFinite && length > 0 && length != duration { duration = length }
+        if let item = player.currentItem, checkEpisodeTrim(item, seconds: seconds) { return }
+        if reachedEnd { return }
         showSpinner = playing && (pendingTarget != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         if localURL != nil {
             checkLocalPlayback(seconds: seconds)

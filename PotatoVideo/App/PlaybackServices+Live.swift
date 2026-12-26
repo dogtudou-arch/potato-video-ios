@@ -34,9 +34,15 @@ extension PlaybackServices {
             },
             fileUnavailable: { OfflineLibrary.shared.fileError = "本机文件已失效，未切换到在线播放。" },
             offset: { LocalLibrary.shared.offset($0, $1) },
-            save: { video, episode, time, duration in
+            save: { video, episode, time, duration, next in
                 let origin = localRow(video, episode)?.video ?? video
-                LocalLibrary.shared.save(origin, episode, time, duration)
+                // One offline folder may include downloads from several
+                // providers. Do not bind the next source URL to the wrong video.
+                let upcoming = next.flatMap { value -> Episode? in
+                    if let row = localRow(video, value), row.video.id != origin.id { return nil }
+                    return value
+                }
+                LocalLibrary.shared.save(origin, episode, time, duration, next: upcoming)
             },
             recordQuality: { UserDefaults.standard.set("\($1)P", forKey: "quality_" + $0.id) }
         )

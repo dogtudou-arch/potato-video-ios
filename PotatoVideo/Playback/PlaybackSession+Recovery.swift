@@ -18,7 +18,7 @@ extension PlaybackSession {
         }
         let position = pendingTarget ?? currentTime
         guard position.isFinite, position >= 0 else { return }
-        if didPlay { services.save(video, episode, position, duration) }
+        if didPlay { services.save(video, episode, position, duration, queue.autoplayNext) }
         didPlay = false
         currentTime = position
         bufferedUntil = 0
@@ -52,7 +52,7 @@ extension PlaybackSession {
             canResume: pendingTarget == nil && item.status == .readyToPlay)
         switch action {
         case .wait: break
-        case .resume: player.playImmediately(atRate: 1)
+        case .resume: player.playImmediately(atRate: playbackSpeed)
         case .reconnect: retryStream(manual: false)
         case .offerRetry:
             showStreamHelp = true
@@ -63,18 +63,20 @@ extension PlaybackSession {
 
     func prepareNextIfNeeded(position: Double, ahead: Double) {
         let buffer = transport.nextBuffer
+        guard canAdvance else { buffer.reset(); return }
+        let end = playbackEnd
         if buffer.attempted {
             // Avoid repeatedly starting and cancelling around the start threshold.
-            if !StreamingBuffer.permitsPreload || (ahead < 5 && duration - position > ahead + 1) {
+            if !StreamingBuffer.permitsPreload || (ahead < 5 && end - position > ahead + 1) {
                 buffer.reset()
             }
             return
         }
-        guard StreamingBuffer.canPreload(duration: duration, position: position, ahead: ahead),
+        guard StreamingBuffer.canPreload(duration: end, position: position, ahead: ahead),
               let next = queue.autoplayNext, !next.url.isFileURL,
               services.file(video, next) == nil else { return }
         buffer.warm(videoID: video.id, episodeID: next.id, url: next.url,
-                    position: services.offset(video, next))
+                    position: max(Double(introSeconds), services.offset(video, next)))
     }
 
     func retryLocal(at position: Double) {

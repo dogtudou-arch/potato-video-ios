@@ -5,7 +5,6 @@ struct SettingsScreen: View {
     @EnvironmentObject private var favorites: FavoritesStore
     @AppStorage(InboxEntry.key) private var saved = Data()
     @AppStorage(DeveloperAPI.unreadKey) private var replies = 0
-    @ObservedObject private var library = LocalLibrary.shared
     @ObservedObject private var downloads = OfflineLibrary.shared
     @State private var panel: SettingsPanel?
     @State private var draft = ""
@@ -28,10 +27,6 @@ struct SettingsScreen: View {
                     VStack(spacing: 0) {
                         NavigationLink(destination: FavoritesView()) {
                             row("star.fill", "我的收藏", "\(total) 部", .orange, true)
-                        }
-                        Divider().padding(.leading, 62)
-                        NavigationLink(destination: WatchHistory()) {
-                            row("clock.arrow.circlepath", "观看历史", "\(library.recent.count) 部", .blue, true)
                         }
                         Divider().padding(.leading, 62)
                         NavigationLink(destination: DownloadList()) {

@@ -20,9 +20,10 @@ final class SourcePreparation {
         }
     }
 
-    func prepare(_ url: URL, at position: Double, preloading: Bool = false) async throws -> AVPlayer {
+    func prepare(_ url: URL, at bookmark: Double, preloading: Bool = false,
+                 trim: EpisodeTrim = EpisodeTrim()) async throws -> AVPlayer {
         try Task.checkCancellation()
-        guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
+        guard bookmark.isFinite && bookmark >= 0 else { throw Failure.cannotSeek }
         let item = StreamingBuffer.makeItem(url)
         if preloading && !url.isFileURL { item.preferredForwardBufferDuration = 12 }
         // This candidate is deliberately detached from the visible layer.
@@ -51,6 +52,7 @@ final class SourcePreparation {
             try await waitForItem()
         }
         let length = item.duration.seconds
+        let position = trim.start(bookmark, duration: length)
         guard !length.isFinite || length > position else { throw Failure.tooShort }
         if position > 0 {
             let target = CMTime(seconds: position, preferredTimescale: 600)

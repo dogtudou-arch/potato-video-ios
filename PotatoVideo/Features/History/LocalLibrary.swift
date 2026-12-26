@@ -14,7 +14,7 @@ import Foundation
         } ?? []
     }
 
-    private func lastWatched(_ video: Video) -> Watched? {
+    func lastWatched(_ video: Video) -> Watched? {
         recent.first { $0.video.id == video.id || VideoGroup.sameWork($0.video, video) }
     }
 
@@ -22,9 +22,10 @@ import Foundation
         lastWatched(video)?.position(for: episode) ?? 0
     }
 
-    func save(_ video: Video, _ episode: Episode, _ seconds: Double, _ duration: Double) {
+    func save(_ video: Video, _ episode: Episode, _ seconds: Double, _ duration: Double, next: Episode? = nil) {
         var item = Watched(video: video, episode: episode, seconds: seconds, duration: duration)
         item.carryPositions(from: lastWatched(video))
+        if item.finished { item.nextEpisode = next }
         recent = [item] + recent.filter { $0.id != video.id && !VideoGroup.sameWork($0.video, video) }.prefix(99)
         persist()
     }

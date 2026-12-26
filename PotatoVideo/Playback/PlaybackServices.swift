@@ -13,6 +13,6 @@ import Foundation
     let file: @MainActor (Video, Episode) -> URL?
     let fileUnavailable: @MainActor () -> Void
     let offset: @MainActor (Video, Episode) -> Double
-    let save: @MainActor (Video, Episode, Double, Double) -> Void
+    let save: @MainActor (Video, Episode, Double, Double, Episode?) -> Void
     let recordQuality: @MainActor (Video, Int) -> Void
 }

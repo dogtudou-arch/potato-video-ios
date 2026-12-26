@@ -67,6 +67,7 @@ struct HomeView: View {
                         if store.showingResults {
                             resultsSection
                         } else {
+                            RecentWatchShelf { searchFocused = false }
                             WeeklyCharts(selected: $chartIndex) { title in
                                 searchFocused = false
                                 store.search(title)
@@ -141,6 +142,95 @@ struct HomeView: View {
     private func runSearch() {
         searchFocused = false
         store.search(store.query)
+    }
+}
+
+// History stays on the device. No metadata searches or remote artwork
+// requests when the home screen shows the three most recent works.
+@MainActor private struct RecentWatchShelf: View {
+    let onPlay: () -> Void
+    @ObservedObject private var library = LocalLibrary.shared
+    @State private var playing: Watched?
+    private let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10), count: 3)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text("观看历史").font(.headline).foregroundStyle(Theme.ink)
+                if library.recent.isEmpty {
+                    Text("暂无记录").font(.caption).foregroundStyle(Theme.muted)
+                }
+                Spacer()
+                NavigationLink(destination: WatchHistory()) {
+                    HStack(spacing: 4) {
+                        Text("全部").font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(MailStyle.green).frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全部观看历史")
+            }
+            if !library.recent.isEmpty {
+                LazyVGrid(columns: columns, spacing: 0) {
+                    ForEach(library.recent.prefix(3)) { item in
+                        Button {
+                            onPlay()
+                            playing = item
+                        } label: {
+                            RecentWatchCard(item: item)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .fullScreenCover(item: $playing) { item in
+            let target = item.resumeEpisode
+            let download = OfflineLibrary.shared.items.first {
+                $0.episode == target && VideoGroup.sameWork($0.video, item.video) && $0.file != nil
+            }
+            PlayerScreen(video: download?.video ?? item.video, episode: target, download: download)
+        }
+    }
+}
+
+private struct RecentWatchCard: View {
+    let item: Watched
+
+    private var label: String {
+        let episode = item.resumeEpisode
+        if let n = VideoGroup.downloadEpisodeNumber(episode) { return "第 \(n) 集" }
+        return episode.name.isEmpty ? "正片" : episode.name
+    }
+
+    private var status: String {
+        if !item.finished { return item.status }
+        if item.resumeEpisode == item.episode { return "已看完 · 重播" }
+        return "继续下一集"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: item.video.title)
+                .font(.system(size: 14, weight: .semibold)).foregroundStyle(Theme.ink)
+                .lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
+            HStack(spacing: 4) {
+                Image(systemName: "play.fill").font(.caption2)
+                Text(verbatim: label).font(.caption.weight(.semibold)).lineLimit(1)
+            }
+            .foregroundStyle(MailStyle.green)
+            Text(verbatim: status).font(.caption.monospacedDigit())
+                .foregroundStyle(Theme.muted).lineLimit(1).minimumScaleFactor(0.7)
+            ProgressView(value: item.fraction(for: item.resumeEpisode) ?? 0)
+                .tint(MailStyle.green)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 15))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.video.title + "，" + label + "，" + status)
     }
 }
 

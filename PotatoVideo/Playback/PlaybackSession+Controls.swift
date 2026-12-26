@@ -34,6 +34,9 @@ extension PlaybackSession {
     func seek(to target: Double) {
         pendingAutoplay = nil
         guard target.isFinite else { return }
+        reachedEnd = false
+        needsIntroCheck = false
+        ignoreOutro = duration > 0 && target >= trim.end(duration)
         if localURL != nil && (showLocalHelp || transport.failed) {
             retryLocal(at: target)
             return
@@ -46,7 +49,7 @@ extension PlaybackSession {
 
     func togglePlayback() {
         guard activeScene, player != nil, !transport.switching, !seeking,
-              !presentation.pickingSource, presentation.panel == nil else { return }
+              presentation.overlay == nil else { return }
         pendingAutoplay = nil
         if localURL == nil && (showStreamHelp || transport.failed) {
             retryStream(manual: true)
@@ -64,7 +67,9 @@ extension PlaybackSession {
             guard activateAudio() else { return }
             recovery.suspend()
             streamRecovery.suspend()
-            if duration > 0 && currentTime >= duration - 0.15 { seek(to: 0) }
+            if reachedEnd || (duration > 0 && currentTime >= duration - 0.15) {
+                seek(to: trim.start(0, duration: duration))
+            }
             transport.play()
         }
         scheduleHide()

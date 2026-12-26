@@ -44,6 +44,7 @@
 		B59C7E4F05FA26DCB56666AC /* StreamingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B84AD484C4D2CBF9A08EF01 /* StreamingBuffer.swift */; };
 		51D993AC6D1A68E5036CA479 /* PlaybackServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = CABAF0A85457DBF078DCE46C /* PlaybackServices.swift */; };
 		8BEE8EE6A0F166794D52ADE3 /* PlaybackSession+Controls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C7EF2DFB79702A9C1DE8088 /* PlaybackSession+Controls.swift */; };
+		55F9A834A343CEAF6D4B20B1 /* PlaybackSession+Options.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16B373154804DF76A1C39AAA /* PlaybackSession+Options.swift */; };
 		03F355BAF13210498E2AAECA /* PlaybackSession+Recovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADC10D8B57FCF9D1F886317D /* PlaybackSession+Recovery.swift */; };
 		4389FFA240DAD6B77245730B /* PlaybackSession+Transitions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B5F569DE52D33822422A8F9 /* PlaybackSession+Transitions.swift */; };
 		A30758FC729DDC244536C568 /* PlaybackSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED9D0FB4715C30CE97561EE2 /* PlaybackSession.swift */; };
@@ -98,6 +99,7 @@
 		0B84AD484C4D2CBF9A08EF01 /* StreamingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "StreamingBuffer.swift"; sourceTree = "<group>"; };
 		CABAF0A85457DBF078DCE46C /* PlaybackServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackServices.swift"; sourceTree = "<group>"; };
 		4C7EF2DFB79702A9C1DE8088 /* PlaybackSession+Controls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackSession+Controls.swift"; sourceTree = "<group>"; };
+		16B373154804DF76A1C39AAA /* PlaybackSession+Options.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackSession+Options.swift"; sourceTree = "<group>"; };
 		ADC10D8B57FCF9D1F886317D /* PlaybackSession+Recovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackSession+Recovery.swift"; sourceTree = "<group>"; };
 		6B5F569DE52D33822422A8F9 /* PlaybackSession+Transitions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackSession+Transitions.swift"; sourceTree = "<group>"; };
 		ED9D0FB4715C30CE97561EE2 /* PlaybackSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PlaybackSession.swift"; sourceTree = "<group>"; };
@@ -259,6 +261,7 @@
 				E98FE5509A2ED961CE50DC0B /* Engine */,
 				CABAF0A85457DBF078DCE46C /* PlaybackServices.swift */,
 				4C7EF2DFB79702A9C1DE8088 /* PlaybackSession+Controls.swift */,
+				16B373154804DF76A1C39AAA /* PlaybackSession+Options.swift */,
 				ADC10D8B57FCF9D1F886317D /* PlaybackSession+Recovery.swift */,
 				6B5F569DE52D33822422A8F9 /* PlaybackSession+Transitions.swift */,
 				ED9D0FB4715C30CE97561EE2 /* PlaybackSession.swift */,
@@ -411,6 +414,7 @@
 				B59C7E4F05FA26DCB56666AC /* StreamingBuffer.swift in Sources */,
 				51D993AC6D1A68E5036CA479 /* PlaybackServices.swift in Sources */,
 				8BEE8EE6A0F166794D52ADE3 /* PlaybackSession+Controls.swift in Sources */,
+				55F9A834A343CEAF6D4B20B1 /* PlaybackSession+Options.swift in Sources */,
 				03F355BAF13210498E2AAECA /* PlaybackSession+Recovery.swift in Sources */,
 				4389FFA240DAD6B77245730B /* PlaybackSession+Transitions.swift in Sources */,
 				A30758FC729DDC244536C568 /* PlaybackSession.swift in Sources */,
