@@ -4,6 +4,7 @@ import Combine
 @main
 struct OfflinePlaybackRecoveryTests {
     @MainActor static func main() async {
+        testBufferingRules()
         var monitor = OfflinePlaybackRecovery()
         for i in 0..<24 {
             precondition(!monitor.needsHelp(now: Double(i)/2, position: nil, failed: false))
@@ -23,7 +24,79 @@ struct OfflinePlaybackRecoveryTests {
             await switchStreams(local: local, stream: stream)
             await naturalEnd(local, next: stream)
             await naturalEnd(stream, next: local)
+            let delayed = stream.deletingLastPathComponent().appendingPathComponent("weak/fixture.m3u8")
+            await delayedStream(delayed)
         }
+    }
+
+    static func testBufferingRules() {
+        func span(_ start: Double, _ length: Double) -> CMTimeRange {
+            CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
+                        duration: CMTime(seconds: length, preferredTimescale: 600))
+        }
+        let ranges = [span(20, 12), span(0, 5), span(5, 3), span(7, 2)]
+        precondition(StreamingBuffer.ahead(at: 2, ranges: ranges) == 7)
+        precondition(StreamingBuffer.ahead(at: 10, ranges: ranges) == 0)
+        precondition(StreamingBuffer.ahead(at: 21, ranges: ranges) == 11)
+        precondition(StreamingBuffer.target(expensive: false, constrained: false) == 90)
+        precondition(StreamingBuffer.target(expensive: true, constrained: false) == 30)
+        precondition(StreamingBuffer.target(expensive: false, constrained: true) == 15)
+        var recovery = StreamRecovery()
+        func sample(_ now: Double, _ ahead: Double = 0, failed: Bool = false,
+                    position: Double = 79.25, canResume: Bool = true) -> StreamRecovery.Action {
+            recovery.sample(now: now, position: position, ahead: ahead, failed: failed,
+                            waiting: true, canResume: canResume)
+        }
+        precondition(sample(0) == .wait && sample(2, 4) == .wait)
+        precondition(sample(3, 5) == .resume && sample(4, 6) == .wait)
+        precondition(sample(19, 9) == .wait && sample(36, 12) == .wait)
+        recovery.suspend()
+        precondition(sample(90) == .wait && sample(103, 2) == .wait)
+        precondition(sample(120) == .wait && sample(121) == .reconnect)
+        precondition(sample(122) == .wait && sample(141) == .offerRetry)
+        precondition(sample(142, position: 100) == .wait)
+        precondition(sample(143, failed: true, position: 100) == .wait)
+        precondition(sample(145, failed: true, position: 100) == .reconnect)
+        recovery = StreamRecovery()
+        precondition(sample(0, 6) == .wait && sample(5, 6, canResume: false) == .wait)
+        precondition(sample(19, 6) == .offerRetry)
+        print("Buffer ranges, network policy and bounded reconnect passed")
+    }
+
+    @MainActor static func delayedStream(_ url: URL) async {
+        let transport = PlaybackTransport()
+        transport.open(url, at: 0)
+        defer { transport.close() }
+        let player = transport.player!
+        let item = player.currentItem!
+        precondition(player.automaticallyWaitsToMinimizeStalling)
+        precondition(item.preferredForwardBufferDuration >= 15)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        item.add(output)
+        var peak = 0.0
+        var frames = 0
+        var recovery = StreamRecovery()
+        for _ in 0..<180 {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            precondition(!transport.failed && item === player.currentItem)
+            let time = player.currentTime()
+            guard time.seconds.isFinite else { continue }
+            StreamingBuffer.tune(item)
+            let ahead = StreamingBuffer.ahead(item, at: time.seconds)
+            peak = max(peak, ahead)
+            let action = recovery.sample(now: ProcessInfo.processInfo.systemUptime, position: time.seconds,
+                ahead: ahead, failed: false, waiting: player.timeControlStatus != .playing,
+                canResume: item.status == .readyToPlay)
+            if action == .resume { player.playImmediately(atRate: 1) }
+            precondition(action != .reconnect && action != .offerRetry)
+            if time.seconds >= 5, output.hasNewPixelBuffer(forItemTime: time),
+               output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) != nil { frames += 1 }
+            if frames >= 3 && peak >= 4 {
+                print("Weak stream passed: peak buffered \(peak)s, frames after delayed segment \(frames)")
+                return
+            }
+        }
+        fatalError("Delayed HLS did not progress: \(peak) buffered, \(frames) frames after delay")
     }
 
     @MainActor static func naturalEnd(_ first: URL, next: URL) async {
@@ -80,6 +153,7 @@ struct OfflinePlaybackRecoveryTests {
         do {
             let candidate = try await SourcePreparation().prepare(stream, at: first)
             precondition(abs(candidate.currentTime().seconds - first) < 1)
+            precondition(candidate.currentItem!.preferredForwardBufferDuration >= 15)
             transport.finishSwitch(with: candidate)
             precondition(transport.player === candidate && original.currentItem == nil)
             precondition(abs(candidate.volume - 0.45) < 0.01)
@@ -88,6 +162,7 @@ struct OfflinePlaybackRecoveryTests {
             transport.pause()
             let pausedAt = transport.beginSwitch()!
             let back = try await SourcePreparation().prepare(local, at: pausedAt)
+            precondition(back.currentItem!.preferredForwardBufferDuration == 0)
             transport.finishSwitch(with: back)
             try await Task.sleep(nanoseconds: 250_000_000)
             precondition(back.rate == 0 && !transport.playing)

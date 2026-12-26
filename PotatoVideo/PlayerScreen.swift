@@ -137,6 +137,10 @@ struct PlayerScreen: View {
     @State private var recovery = OfflinePlaybackRecovery()
     @State private var showLocalHelp = false
     @State private var showSpinner = false
+    @State private var streamRecovery = StreamRecovery()
+    @State private var bufferedAhead = 0.0
+    @State private var reconnecting = false
+    @State private var showStreamHelp = false
     @State private var lastQuality = 0
     @State private var gestureKind: GestureKind = .none
     @State private var gestureLevel = 0.0
@@ -174,6 +178,7 @@ struct PlayerScreen: View {
         .onDisappear(perform: stop)
         .onChange(of: scenePhase) { phase in
             recovery.suspend()
+            streamRecovery.suspend()
             if phase != .active {
                 pendingAutoplay = nil
                 rememberPosition()
@@ -186,6 +191,7 @@ struct PlayerScreen: View {
             switch type {
             case .began:
                 transport.beginInterruption()
+                streamRecovery.suspend()
                 recovery.suspend()
             case .ended:
                 let flags = event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
@@ -208,6 +214,7 @@ struct PlayerScreen: View {
             }
             showLocalHelp = false
             showSpinner = false
+            resetStreamState()
             controlsVisible = true
             hideTask?.cancel()
             guard scenePhase == .active, !pickingSource else { return }
@@ -239,7 +246,9 @@ struct PlayerScreen: View {
                     .padding(canvas.controls)
                 }
 
-                if showLocalHelp && !seeking {
+                if showStreamHelp && !seeking && !transport.switching && !pickingSource {
+                    streamHelp.padding(canvas.controls)
+                } else if showLocalHelp && !seeking {
                     localHelp.padding(canvas.controls)
                 } else if let seekHint {
                     Text(seekHint)
@@ -249,7 +258,17 @@ struct PlayerScreen: View {
                         .padding(.vertical, 14)
                         .background(.black.opacity(0.55), in: Capsule())
                         .allowsHitTesting(false)
-                } else if showSpinner && !seeking {
+                } else if showSpinner && !seeking && localURL == nil && !transport.switching && !pickingSource {
+                    HStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text(reconnecting ? "正在重新连接" : (bufferedAhead >= 1 ? "已缓冲 \(bufferedSeconds) 秒" : "正在缓冲"))
+                            .font(.subheadline.monospacedDigit())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 13)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .allowsHitTesting(false)
+                } else if showSpinner && !seeking && localURL != nil {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
@@ -365,9 +384,10 @@ struct PlayerScreen: View {
     // episode change plays the target's own bookmark. Neither replaces the
     // old player until a new item has loaded and reached the requested time.
     @MainActor private func transition(to choice: Video, choices: [Video], newEpisode: Episode?, automatic: Bool = false) {
-        guard switchTask == nil, !seeking, let oldTime = transport.beginSwitch() else { return }
+        guard switchTask == nil, !seeking, let oldTime = transport.beginSwitch(fallback: currentTime) else { return }
         pendingAutoplay = nil
         currentTime = oldTime
+        streamRecovery.suspend()
         hideTask?.cancel()
         hintTask?.cancel()
         seekHint = nil
@@ -421,6 +441,7 @@ struct PlayerScreen: View {
                 video = choice
                 alternatives = choices
                 localURL = url.isFileURL ? url : nil
+                resetStreamState()
                 duration = length.isFinite && length > 0 ? length : 0
                 lastQuality = 0
                 currentTime = position
@@ -465,6 +486,18 @@ struct PlayerScreen: View {
                 }
             })
             .tint(.white)
+            .background {
+                if localURL == nil && duration > 0 && bufferedAhead > 0 && !seeking {
+                    GeometryReader { track in
+                        let fraction = min(1, max(0, (currentTime + bufferedAhead) / duration))
+                        Capsule().fill(.white.opacity(0.42))
+                            .frame(width: track.size.width * fraction, height: 4)
+                            .position(x: track.size.width * fraction / 2, y: track.size.height / 2)
+                    }
+                    .padding(.horizontal, 14)
+                    .allowsHitTesting(false)
+                }
+            }
 
             HStack(spacing: 0) {
                 if queue.previous != nil || queue.next != nil {
@@ -473,9 +506,12 @@ struct PlayerScreen: View {
                 Button {
                     pendingAutoplay = nil
                     guard player != nil else { return }
-                    if showLocalHelp || (localURL != nil && transport.failed) {
+                    if localURL == nil && (showStreamHelp || transport.failed) {
+                        retryStream(manual: true)
+                    } else if showLocalHelp || (localURL != nil && transport.failed) {
                         retryLocal(at: currentTime)
                     } else if playing {
+                        streamRecovery.suspend()
                         transport.pause()
                     } else {
                         recovery.suspend()
@@ -484,12 +520,12 @@ struct PlayerScreen: View {
                     }
                     scheduleHide()
                 } label: {
-                    Image(systemName: showLocalHelp ? "arrow.clockwise" : (playing ? "pause.fill" : "play.fill"))
+                    Image(systemName: showLocalHelp || showStreamHelp ? "arrow.clockwise" : (playing ? "pause.fill" : "play.fill"))
                         .font(.system(size: 20))
                         .frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(showLocalHelp ? "重试" : (playing ? "暂停" : "播放"))
+                .accessibilityLabel(showLocalHelp || showStreamHelp ? "重试" : (playing ? "暂停" : "播放"))
                 if queue.previous != nil || queue.next != nil {
                     episodeButton(queue.next, symbol: "forward.end.fill", label: "下一集")
                 }
@@ -497,6 +533,17 @@ struct PlayerScreen: View {
                     .font(.system(size: 13, design: .monospaced))
                     .lineLimit(1).minimumScaleFactor(0.7)
                     .padding(.leading, 6)
+                if landscape && localURL == nil && !seeking && bufferedSeconds > 0 {
+                    ViewThatFits(in: .horizontal) {
+                        Text("已缓冲 \(bufferedSeconds) 秒")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.74))
+                            .padding(.leading, 14)
+                            .fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                    .layoutPriority(-1)
+                }
                 Spacer(minLength: 0)
                 Button {
                     toggleOrientation(landscape: landscape)
@@ -599,8 +646,81 @@ struct PlayerScreen: View {
             return
         }
         recovery.suspend()
+        resetStreamState()
         currentTime = target
         transport.seek(to: target)
+    }
+
+    private var bufferedSeconds: Int {
+        Int(min(86_400, max(0, bufferedAhead)))
+    }
+
+    private var streamHelp: some View {
+        VStack(spacing: 12) {
+            Text("播放暂时中断，进度已保留").font(.subheadline)
+            HStack(spacing: 20) {
+                Button("原位重试") { retryStream(manual: true) }
+                Button("切换片源") {
+                    hideTask?.cancel()
+                    pickingSource = true
+                }
+                .disabled(pendingTarget != nil)
+            }
+            .buttonStyle(.bordered)
+        }
+        .foregroundStyle(.white)
+        .padding(16)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func resetStreamState() {
+        streamRecovery = StreamRecovery()
+        showStreamHelp = false
+        reconnecting = false
+        bufferedAhead = 0
+    }
+
+    private func retryStream(manual: Bool) {
+        guard localURL == nil, !queue.localOnly, !transport.switching, !transport.interrupted,
+              !episode.url.isFileURL, scenePhase == .active, manual || playing else { return }
+        if manual { resetStreamState() }
+        let position = pendingTarget ?? currentTime
+        guard position.isFinite, position >= 0 else { return }
+        if didPlay { LocalLibrary.shared.save(video, episode, position, duration) }
+        didPlay = false
+        currentTime = position
+        bufferedAhead = 0
+        showStreamHelp = false
+        reconnecting = true
+        showSpinner = true
+        transport.open(episode.url, at: position)
+        scheduleHide()
+    }
+
+    private func checkStream(_ player: AVPlayer) {
+        guard let item = player.currentItem, !queue.localOnly else { return }
+        StreamingBuffer.tune(item)
+        let position = pendingTarget ?? currentTime
+        if !seeking { bufferedAhead = StreamingBuffer.ahead(item, at: position) }
+        guard playing, !seeking, !pickingSource, scenePhase == .active else {
+            streamRecovery.suspend()
+            return
+        }
+        let running = player.timeControlStatus == .playing && pendingTarget == nil && !transport.failed
+        if running { reconnecting = false; showStreamHelp = false }
+        let action = streamRecovery.sample(now: ProcessInfo.processInfo.systemUptime, position: position,
+            ahead: bufferedAhead, failed: transport.failed, waiting: !running,
+            canResume: pendingTarget == nil && item.status == .readyToPlay)
+        switch action {
+        case .wait: break
+        case .resume: player.playImmediately(atRate: 1)
+        case .reconnect: retryStream(manual: false)
+        case .offerRetry:
+            showStreamHelp = true
+            reconnecting = false
+            controlsVisible = true
+            hideTask?.cancel()
+        }
     }
 
     private var localHelp: some View {
@@ -716,7 +836,7 @@ struct PlayerScreen: View {
     }
 
     private func rememberPosition() {
-        guard didPlay, !seeking, pendingTarget == nil, !showLocalHelp,
+        guard didPlay, !seeking, pendingTarget == nil, !showLocalHelp, !transport.failed,
               let seconds = player?.currentTime().seconds, seconds.isFinite, seconds >= 0 else { return }
         lastSaved = Date()
         LocalLibrary.shared.save(video, episode, seconds, duration)
@@ -755,7 +875,12 @@ struct PlayerScreen: View {
         let length = player.currentItem?.duration.seconds ?? 0
         if length.isFinite && length > 0 && length != duration { duration = length }
         showSpinner = playing && (pendingTarget != nil || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-        if localURL != nil { checkLocalPlayback(seconds: seconds) }
+        if localURL != nil {
+            checkLocalPlayback(seconds: seconds)
+        } else {
+            checkStream(player)
+            guard transport.player === player else { return }
+        }
         if playing, player.timeControlStatus == .playing, pendingTarget == nil {
             didPlay = true
             if Date().timeIntervalSince(lastSaved) > 10 { rememberPosition() }

@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import Network
 
 // Time without progress is a reason to offer help, not permission to pause
 // playback, throw away a buffering item, or change the user's position.
@@ -20,6 +21,109 @@ struct OfflinePlaybackRecovery {
     }
 }
 
+// Configure the AVPlayerItem that actually plays, including the item staged
+// for a source or episode transition. Do not start a separate HTTP downloader.
+enum StreamingBuffer {
+    private static let network: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { _ in }
+        monitor.start(queue: DispatchQueue(label: "potato.video.buffer-policy"))
+        return monitor
+    }()
+
+    static func target(expensive: Bool, constrained: Bool) -> Double {
+        constrained ? 15 : (expensive ? 30 : 90)
+    }
+
+    static func tune(_ item: AVPlayerItem) {
+        let path = network.currentPath
+        let seconds = target(expensive: path.isExpensive || path.status != .satisfied,
+                             constrained: path.isConstrained)
+        if item.preferredForwardBufferDuration != seconds {
+            item.preferredForwardBufferDuration = seconds
+        }
+    }
+
+    static func makeItem(_ url: URL) -> AVPlayerItem {
+        let item = AVPlayerItem(url: url)
+        if !url.isFileURL { tune(item) }
+        return item
+    }
+
+    // Ranges left behind by a seek may be disconnected from the current
+    // playhead. Only count media that can be played without crossing a hole.
+    static func ahead(at position: Double, ranges: [CMTimeRange]) -> Double {
+        guard position.isFinite, position >= 0 else { return 0 }
+        var end = position
+        for range in ranges.sorted(by: { $0.start.seconds < $1.start.seconds }) {
+            let start = range.start.seconds
+            let stop = range.end.seconds
+            guard start.isFinite, stop.isFinite, stop > start else { continue }
+            if start > end + 0.05 { break }
+            end = max(end, stop)
+        }
+        return end - position
+    }
+
+    static func ahead(_ item: AVPlayerItem, at position: Double) -> Double {
+        ahead(at: position, ranges: item.loadedTimeRanges.map { $0.timeRangeValue })
+    }
+}
+
+// A network stall is not a user pause. Let AVPlayer fill short gaps, try
+// usable buffered frames once, and only reopen a dead stream once per stall.
+struct StreamRecovery {
+    enum Action: Equatable { case wait, resume, reconnect, offerRetry }
+    private var lastTime: Double?
+    private var lastEnd: Double = 0
+    private var stalledSince: Double?
+    private var idleSince: Double?
+    private var failureSince: Double?
+    private var triedPlaying = false
+    private var retriedAt: Double?
+
+    mutating func suspend() {
+        let retry = retriedAt
+        self = Self()
+        retriedAt = retry
+    }
+
+    mutating func sample(now: Double, position: Double, ahead: Double, failed: Bool,
+                         waiting: Bool, canResume: Bool) -> Action {
+        guard position.isFinite, position >= 0 else { return .wait }
+        if let retry = retriedAt, position >= retry + 15 { retriedAt = nil }
+        if lastTime == nil || abs(position - (lastTime ?? position)) > 0.05 {
+            stalledSince = now
+            idleSince = now
+            lastTime = position
+            lastEnd = position + ahead
+            triedPlaying = false
+        }
+        if position + ahead > lastEnd + 0.05 {
+            lastEnd = position + ahead
+            idleSince = now
+        }
+        if failed {
+            if failureSince == nil { failureSince = now }
+        } else {
+            failureSince = nil
+        }
+        let stalled = now - (stalledSince ?? now)
+        if !failed, waiting, canResume, ahead >= 4, stalled >= 3, !triedPlaying {
+            triedPlaying = true
+            return .resume
+        }
+        // Growing ranges mean the existing request is still working. A
+        // terminal AVPlayer error cannot recover by just waiting for data.
+        let dead = failed ? now - (failureSince ?? now) >= 2 : now - (idleSince ?? now) >= 18
+        guard dead else { return .wait }
+        if retriedAt != nil || (!failed && ahead >= 4) { return .offerRetry }
+        retriedAt = position
+        suspend()
+        return .reconnect
+    }
+}
+
 // The same AVPlayer transport runs in the app and in the local-media smoke test.
 @MainActor final class PlaybackTransport: ObservableObject {
     @Published private(set) var player: AVPlayer?
@@ -34,10 +138,13 @@ struct OfflinePlaybackRecovery {
 
     func open(_ url: URL, at position: Double) {
         let volume = player?.volume ?? 1
+        let muted = player?.isMuted ?? false
         close()
         // Let AVFoundation resolve its own downloaded HLS package and timing.
-        let next = AVPlayer(playerItem: AVPlayerItem(url: url))
+        let next = AVPlayer(playerItem: StreamingBuffer.makeItem(url))
+        if !url.isFileURL { next.automaticallyWaitsToMinimizeStalling = true }
         next.volume = volume
+        next.isMuted = muted
         player = next
         wantsPlayback = true
         if position > 0 && position.isFinite {
@@ -107,10 +214,11 @@ struct OfflinePlaybackRecovery {
 
     // Hold the old item at its actual position until the new stream has
     // completed a seek. Do not turn a user pause into a play request.
-    func beginSwitch() -> Double? {
+    func beginSwitch(fallback: Double? = nil) -> Double? {
         guard !switching, let player, pendingTarget == nil else { return nil }
         player.pause()
-        let time = player.currentTime().seconds
+        let observed = player.currentTime().seconds
+        let time = (failed || !observed.isFinite) ? (fallback ?? observed) : observed
         guard time.isFinite, time >= 0 else {
             if playing { player.play() }
             return nil
@@ -164,12 +272,13 @@ final class SourcePreparation {
     func prepare(_ url: URL, at position: Double) async throws -> AVPlayer {
         try Task.checkCancellation()
         guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
-        let item = AVPlayerItem(url: url)
+        let item = StreamingBuffer.makeItem(url)
         // This candidate is deliberately detached from the visible layer.
         // Supply a temporary video output so video-only streams can preroll.
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
         item.add(output)
         let next = AVPlayer(playerItem: item)
+        if !url.isFileURL { next.automaticallyWaitsToMinimizeStalling = true }
         var committed = false
         defer {
             if !committed {
