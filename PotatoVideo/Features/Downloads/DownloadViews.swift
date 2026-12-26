@@ -28,7 +28,17 @@ struct DownloadPicker: View {
 struct DownloadList: View {
     private enum Page: Hashable { case transfers, completed }
     @ObservedObject private var downloads = OfflineLibrary.shared
-    @State private var page: Page = .transfers
+    @Environment(\.dismiss) private var dismiss
+    private let folderID: String?
+    private let folderName: String?
+    @State private var page: Page
+
+    init(folder: DownloadGroup? = nil) {
+        folderID = folder?.id
+        folderName = folder?.rows.first?.video.title
+        _page = State(initialValue: folder == nil ? .transfers : .completed)
+    }
+
     @State private var opened = false
     @State private var playing: SavedEpisode?
     @State private var deleting: SavedEpisode?
@@ -42,6 +52,9 @@ struct DownloadList: View {
     @State private var now = Date()
 
     private var visibleItems: [SavedEpisode] {
+        if let folderID {
+            return DownloadGroup.completed(downloads.items).first { $0.id == folderID }?.rows ?? []
+        }
         if page == .completed { return downloads.items.filter { $0.path != nil } }
         let unfinished = downloads.items.filter { $0.path == nil }
         let running = unfinished.filter { $0.pending && !$0.queued }
@@ -105,18 +118,28 @@ struct DownloadList: View {
 
     private var managedRows: some View {
         VStack(spacing: 0) {
-            pagePicker
-            rows.id(page)
+            if folderID == nil { pagePicker }
+            if page == .transfers {
+                transferRows
+            } else if folderID != nil {
+                episodeRows
+            } else {
+                completedRows
+            }
         }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("下载管理").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(folderName ?? "下载管理").navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible, for: .navigationBar).tint(MailStyle.green)
             .toolbar { selectionToolbar }
             .onChange(of: visibleIDs) { ids in
                 selected.formIntersection(ids)
-                if ids.isEmpty { selecting = false }
+                if ids.isEmpty {
+                    selecting = false
+                    if folderID != nil { dismiss() }
+                }
             }
             .onAppear {
+                guard folderID == nil else { return }
                 downloads.restoreExisting()
                 if !opened {
                     opened = true
@@ -151,11 +174,11 @@ struct DownloadList: View {
         .disabled(retrying)
     }
 
-    private var rows: some View {
+    private var transferRows: some View {
         let items = visibleItems
         return List {
             if items.isEmpty {
-                Text(page == .transfers ? "暂无下载任务，可在影片详情页点击「下载选集」" : "下载完成后，可在这里离线观看。")
+                Text("暂无下载任务，可在影片详情页点击「下载选集」")
                     .foregroundStyle(.secondary)
             }
             ForEach(items) { item in
@@ -171,6 +194,104 @@ struct DownloadList: View {
             }
         }
         .disabled(retrying)
+    }
+
+    // Groups are a view over the current rows. Keep selection as file IDs, so
+    // finishing another episode during a confirmation never selects it too.
+    private var completedRows: some View {
+        let groups = DownloadGroup.completed(downloads.items)
+        return List {
+            if groups.isEmpty {
+                Text("下载完成后，可在这里离线观看。").foregroundStyle(.secondary)
+            }
+            ForEach(groups) { group in
+                if let first = group.rows.first {
+                    if group.isSeries {
+                        folderRow(group, first: first)
+                    } else {
+                        playableRow(first, inFolder: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private var episodeRows: some View {
+        let episodes = visibleItems
+        return List {
+            Section {
+                ForEach(episodes) { item in
+                    playableRow(item, inFolder: true)
+                }
+            } header: {
+                Text("已下载 \(episodes.count) 集")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func folderRow(_ group: DownloadGroup, first: SavedEpisode) -> some View {
+        let ids = Set(group.rows.map(\.id))
+        let label = DownloadShelfLabel(item: first, kind: .series(group.rows.count))
+        if selecting {
+            shelfSelection(ids: ids, label: label)
+        } else {
+            NavigationLink(destination: DownloadList(folder: group)) { label }
+                .accessibilityHint("打开已下载的剧集")
+        }
+    }
+
+    @ViewBuilder private func playableRow(_ item: SavedEpisode, inFolder: Bool) -> some View {
+        let label = DownloadShelfLabel(item: item, kind: inFolder ? .episode : .movie)
+        if selecting {
+            shelfSelection(ids: [item.id], label: label)
+        } else {
+            Button {
+                guard item.file != nil else {
+                    downloads.fileError = "本机文件已失效，请重新下载。"
+                    return
+                }
+                playing = item
+            } label: {
+                HStack(spacing: 12) {
+                    label
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2).foregroundStyle(MailStyle.green).accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("播放本机视频")
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                Button("删除", role: .destructive) { deleting = item }
+            }
+            .contextMenu {
+                if !(item.copies ?? []).isEmpty {
+                    Button("清理重复副本") { cleanup = item }
+                }
+                Button("删除", role: .destructive) { deleting = item }
+            }
+        }
+    }
+
+    private func shelfSelection(ids: Set<String>, label: DownloadShelfLabel) -> some View {
+        let all = selected.isSuperset(of: ids)
+        let partial = !all && !selected.isDisjoint(with: ids)
+        let symbol = all ? "checkmark.circle.fill" : (partial ? "minus.circle.fill" : "circle")
+        return Button {
+            if all { selected.subtract(ids) } else { selected.formUnion(ids) }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.title2)
+                    .foregroundStyle(all || partial ? MailStyle.green : Color.secondary)
+                    .accessibilityHidden(true)
+                label
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(partial ? "部分已选" : (all ? "已选" : "未选"))
+        .accessibilityAddTraits(all ? .isSelected : [])
     }
 
     @ToolbarContentBuilder private var selectionToolbar: some ToolbarContent {
@@ -301,6 +422,62 @@ struct DownloadList: View {
             Button("清理重复副本（\(copies.count)）") { cleanup = item }.buttonStyle(.borderless)
                 .font(.subheadline)
         }
+    }
+}
+
+private struct DownloadShelfLabel: View {
+    enum Kind { case series(Int), movie, episode }
+    let item: SavedEpisode
+    let kind: Kind
+
+    private var title: String {
+        guard case .episode = kind else { return item.video.title }
+        let name = item.episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty { return "正片" }
+        if name.count <= 4, let n = Int(name) { return "第 \(n) 集" }
+        return name
+    }
+
+    private var subtitle: String {
+        let year = item.video.year.trimmingCharacters(in: .whitespacesAndNewlines)
+        let note: String
+        switch kind {
+        case let .series(count): note = "已下载 \(count) 集"
+        case .movie: note = item.episode.name.isEmpty ? "正片" : item.episode.name
+        case .episode: return ""
+        }
+        return [year, note].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    @ViewBuilder private var icon: some View {
+        switch kind {
+        case .series: tile("folder.fill", color: MailStyle.green)
+        case .movie: tile("film.fill", color: .indigo)
+        case .episode: EmptyView()
+        }
+    }
+
+    private func tile(_ name: String, color: Color) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(color).frame(width: 42, height: 42)
+            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .accessibilityHidden(true)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            icon
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: title).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
+                if !subtitle.isEmpty {
+                    Text(verbatim: subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
     }
 }
 

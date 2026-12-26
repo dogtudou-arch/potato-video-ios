@@ -133,6 +133,56 @@ struct SavedEpisode: Identifiable, Codable {
     var file: URL? { LocalMedia.shared.file(path) }
 }
 
+// A presentation-only view of completed rows. Preserve original row IDs,
+// paths and source choices for playback, selection and deletion.
+struct DownloadGroup: Identifiable {
+    let id: String
+    let rows: [SavedEpisode]
+    let isSeries: Bool
+
+    // An offline player receives just the tapped folder. Resolve duplicates
+    // in favour of the selected copy without hiding any files in the list.
+    static func playbackRows(for selected: SavedEpisode, in items: [SavedEpisode]) -> [SavedEpisode] {
+        guard let group = completed(items).first(where: { $0.rows.contains { $0.id == selected.id } }),
+              group.isSeries else { return [selected] }
+        var seen = Set<String>()
+        let selectedKey = VideoGroup.bookmarkKey(selected.episode)
+        return group.rows.filter { row in
+            let key = VideoGroup.bookmarkKey(row.episode)
+            if key == selectedKey { return row.id == selected.id }
+            return seen.insert(key).inserted
+        }
+    }
+
+    static func completed(_ items: [SavedEpisode]) -> [DownloadGroup] {
+        let entries = items.filter { $0.path != nil }.map { row in
+            (row: row, position: VideoGroup.downloadPosition(row.episode, of: row.video))
+        }
+        // A single numbered episode already belongs in its folder. Unnumbered
+        // extras join that folder, but standalone films remain directly playable.
+        let series = Set(entries.filter { $0.position.series }.compactMap { $0.position.work })
+        var order = [String]()
+        var buckets = [String: [(row: SavedEpisode, number: Int)]]()
+        for entry in entries {
+            let key: String
+            if let work = entry.position.work, series.contains(work) {
+                key = "series:" + work
+            } else {
+                key = "item:" + entry.row.id
+            }
+            if buckets[key] == nil { order.append(key) }
+            buckets[key, default: []].append((entry.row, entry.position.order ?? Int.max))
+        }
+        return order.map { key in
+            let sorted = buckets[key, default: []].sorted { lhs, rhs in
+                if lhs.number != rhs.number { return lhs.number < rhs.number }
+                return lhs.row.episode.name.localizedStandardCompare(rhs.row.episode.name) == .orderedAscending
+            }
+            return DownloadGroup(id: key, rows: sorted.map { $0.row }, isSeries: key.hasPrefix("series:"))
+        }
+    }
+}
+
 // A baseline is per running task. Never count existing files, resuming a
 // suspended transfer, or the time in the background as instantaneous speed.
 struct TransferRate {

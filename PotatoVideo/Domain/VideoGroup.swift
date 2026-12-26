@@ -80,6 +80,42 @@ struct VideoGroup: Identifiable, Sendable {
         return [title.isEmpty ? video.id : title, year, Set(tags).sorted().joined(separator: ",")].joined(separator: "|")
     }
 
+    // Download folders can recognise descriptive labels more liberally than
+    // playback: a folder never authorises substituting one episode for another.
+    private static let seasonPrefix = try! NSRegularExpression(
+        pattern: #"^(?:s([0-9]{1,3})[._-]?(?=e[0-9])|第([0-9一二三四五六七八九十两]+)季)"#
+    )
+    private static let episodePrefix = try! NSRegularExpression(
+        pattern: #"^(?:第|episode|ep|e)?[._-]?([0-9]{1,4}|[零〇一二三四五六七八九十百两]{1,6})(?:集|话|期|回|[:._-])"#
+    )
+    private static let episodeCount = try! NSRegularExpression(
+        pattern: #"(?:全|共|更新至|第)[0-9一二三四五六七八九十百两]+(?:集|话|期)"#
+    )
+
+    static func downloadPosition(_ episode: Episode, of video: Video) -> (work: String?, order: Int?, series: Bool) {
+        var label = compact(episode.name)
+        if isMovie(label) { return (nil, nil, false) }
+
+        // Some catalogues put every season in a single entry with S01E02
+        // or 第一季第2集 labels. Keep these apart even with identical video IDs.
+        var key = workKey(video)
+        if let match = seasonPrefix.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)),
+           let index = Range(match.range(at: 1), in: label) ?? Range(match.range(at: 2), in: label),
+           let value = number(String(label[index])), let prefix = Range(match.range, in: label) {
+            if !key.contains("第\(value)季") { key += "|season:\(value)" }
+            label.removeSubrange(prefix)
+        }
+        let range = NSRange(label.startIndex..., in: label)
+        if bonusLabel.firstMatch(in: label, range: range) != nil { return (key, nil, false) }
+        if let order = episodeOrder(label) { return (key, order, true) }
+        if let match = episodePrefix.firstMatch(in: label, range: range),
+           let index = Range(match.range(at: 1), in: label),
+           let n = number(String(label[index])) { return (key, n * 4, true) }
+        let metadata = compact(video.remarks + " " + video.version)
+        let series = episodeCount.firstMatch(in: metadata, range: NSRange(metadata.startIndex..., in: metadata)) != nil
+        return (key, nil, series)
+    }
+
     // Exact names also identify dated shows and specials. Never substitute an episode by list position.
     static func matchingEpisode(_ episode: Episode, in list: [Episode]) -> Episode? {
         let label = compact(episode.name)

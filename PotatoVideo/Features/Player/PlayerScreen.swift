@@ -24,7 +24,7 @@ import UIKit
          alternatives: [Video] = [], onSwitch: @escaping (Video, [Episode], [Video]) -> Void = { _, _, _ in }) {
         _session = StateObject(wrappedValue: PlaybackSession(
             video: video, queue: EpisodeQueue(episode, in: episodes, localOnly: download != nil),
-            alternatives: alternatives, services: .live))
+            alternatives: alternatives, services: .live(for: download)))
         self.download = download
         self.onSwitch = onSwitch
     }

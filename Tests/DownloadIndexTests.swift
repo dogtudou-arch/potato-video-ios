@@ -74,6 +74,9 @@ struct DownloadIndexTests {
         var rows = index.load()
         precondition(rows.count == 1 && rows[0].path == complete && rows[0].status == "已下载")
         precondition(rows[0].receivedData == nil && rows[0].lastActivity == nil)
+        let legacyGroups = DownloadGroup.completed(rows)
+        precondition(legacyGroups.count == 1 && legacyGroups[0].isSeries)
+        precondition(legacyGroups[0].rows.map(\.id) == [legacy.id])
         rows[0].verifyOnly = true
         rows[0].copies = [complete]
         var other = SavedEpisode(video: video, episode: episode)
@@ -88,12 +91,14 @@ struct DownloadIndexTests {
         try index.deleteFiles([complete], owner: legacy.id, rows: [restored[0]])
         let missing = index.load()[0]
         precondition(missing.path == nil && missing.error == "文件已失效")
+        precondition(DownloadGroup.completed([missing]).isEmpty)
         print("Download index passed: local paths, completed HLS, legacy data, shared files and missing files")
 
         let ready = try package("episode-1", complete: "YES")
         checkProgress(index, video: video)
         checkQueue(index, video: video)
         checkStates(index, video: video, episode: episode, path: ready)
+        try checkCompletedGroups(index, video: video) { try package($0, complete: "YES") }
 
         // Noncontiguous selection: one HLS download, one partial transfer
         // and an owned MP4. Retained rows can reference files in any field.
@@ -150,6 +155,84 @@ struct DownloadIndexTests {
     private static func row(_ video: Video, _ label: String) -> SavedEpisode {
         let url = URL(string: "https://example.invalid/\(UUID().uuidString).m3u8")!
         return SavedEpisode(video: video, episode: Episode(name: label, url: url))
+    }
+
+    private static func checkCompletedGroups(_ index: DownloadIndex, video: Video,
+                                             package: (String) throws -> String) throws {
+        func work(_ id: String, _ title: String, year: String = "2026", version: String = "") -> Video {
+            Video(source: Source.all[1], vodID: id, title: title, year: year, remarks: "", version: version)
+        }
+        func saved(_ work: Video, _ label: String) throws -> SavedEpisode {
+            var item = row(work, label)
+            item.path = try package(item.id)
+            item.progress = 1
+            return item
+        }
+        let first = try saved(work("other", "示 例（2026）", year: "2026年"), "EP001")
+        let second = try saved(video, "第二集")
+        let tenth = try saved(video, "第10集")
+        let nextSeason = try saved(work("s2", "示例 第二季"), "第01集")
+        let remake = try saved(work("remake", "示例", year: "2021"), "第01集")
+        let edition = try saved(work("dub", "示例", version: "粤语"), "第01集")
+        let film = try saved(work("film", "同名电影"), "正片")
+        let otherFilm = try saved(work("film2", "同名电影"), "HD")
+        let standalone = try saved(work("one", "独立作品"), "完整版")
+        let pending = SavedEpisode.queued(video: video, episode: row(video, "第3集").episode)
+        var failed = row(video, "第4集")
+        failed.error = "下载中断"
+        var checking = row(video, "第5集")
+        checking.verifyOnly = true
+        let unfinished = [pending, failed, checking]
+        precondition(DownloadGroup.completed(unfinished).isEmpty)
+
+        // Interleave titles, sources and episode numbers in newest-first storage order.
+        let all = unfinished + [film, tenth, nextSeason, first, otherFilm, remake, second, edition, standalone]
+        index.save(all)
+        let groups = DownloadGroup.completed(index.load())
+        let expected = [[film.id], [first.id, second.id, tenth.id], [nextSeason.id],
+                        [otherFilm.id], [remake.id], [edition.id], [standalone.id]]
+        precondition(groups.map { $0.rows.map(\.id) } == expected)
+        precondition(groups.map(\.isSeries) == [false, true, true, false, true, true, false])
+        precondition(Set(groups.map(\.id)).count == groups.count)
+        precondition(index.load().map(\.id) == all.map(\.id))
+        let alternateFirst = try saved(video, "第01集")
+        let duplicates = DownloadGroup.completed([first, alternateFirst])
+        precondition(duplicates.count == 1 && duplicates[0].rows.count == 2)
+        precondition(Set(duplicates[0].rows.map(\.id)) == [first.id, alternateFirst.id])
+
+        let playback = DownloadGroup.playbackRows(for: first, in: all + [alternateFirst])
+        precondition(playback.map(\.id) == [first.id, second.id, tenth.id])
+        let playlist = playback.map(\.episode)
+        precondition(EpisodeQueue(first.episode, in: playlist, localOnly: true).autoplayNext == second.episode)
+        precondition(EpisodeQueue(second.episode, in: playlist, localOnly: true).autoplayNext == nil)
+        precondition(DownloadGroup.playbackRows(for: film, in: all).map(\.id) == [film.id])
+        let seasonOne = try saved(video, "S01E02")
+        let seasonTwo = try saved(video, "S02E01")
+        let earlier = try saved(video, "S01E01")
+        let seasons = DownloadGroup.completed([seasonOne, seasonTwo, earlier])
+        precondition(seasons.map { $0.rows.map(\.id) } == [[earlier.id, seasonOne.id], [seasonTwo.id]])
+        let up = try saved(video, "第3集上")
+        let down = try saved(video, "第3集下")
+        let withParts = DownloadGroup.completed([tenth, down, second, up])
+        precondition(withParts.first?.rows.map(\.id) == [second.id, up.id, down.id, tenth.id])
+
+        // Deleting the newest episode must not lose the open series or renumber gaps.
+        let single = index.removing(ids: [tenth.id], from: all)
+        precondition(single.failed.isEmpty && index.media.file(tenth.path) == nil)
+        let remainingGroups = DownloadGroup.completed(single.remaining)
+        guard let series = remainingGroups.first(where: { $0.id == groups[1].id }) else {
+            preconditionFailure("Series identity changed when removing an episode")
+        }
+        precondition(series.rows.map(\.id) == [first.id, second.id])
+        let snapshot = Set(series.rows.map(\.id))
+        let justFinished = try saved(video, "第6集")
+        let whole = index.removing(ids: snapshot, from: [justFinished] + single.remaining)
+        precondition(whole.failed.isEmpty)
+        let untouched = [justFinished] + unfinished + [film, nextSeason, otherFilm, remake, edition, standalone]
+        precondition(whole.remaining.map(\.id) == untouched.map(\.id))
+        for item in [first, second] { precondition(index.media.file(item.path) == nil) }
+        for item in untouched where item.path != nil { precondition(index.media.file(item.path) != nil) }
+        print("Completed download groups passed: legacy rows, order, movies, editions, filters and scoped removal")
     }
 
     private static func checkProgress(_ index: DownloadIndex, video: Video) {
