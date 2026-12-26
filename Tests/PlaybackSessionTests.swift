@@ -25,6 +25,24 @@ import Foundation
                             alternatives: [], services: services)
         }
 
+        let remote = Episode(name: "第1集", url: URL(string: "https://example.invalid/movie.m3u8")!)
+        let online = PlaybackSession(video: video, queue: EpisodeQueue(remote, in: [remote]),
+                                     alternatives: [], services: services)
+        online.duration = 60
+        online.currentTime = 20.25
+        online.bufferedUntil = 32.9
+        precondition(online.bufferCaption == "缓冲 12 秒")
+        online.seeking = true
+        precondition(online.bufferCaption == "缓冲 – 秒")
+        online.seeking = false
+        online.currentTime = 56.5
+        precondition(online.bufferCaption == "缓冲 0 秒")
+        online.bufferedUntil = 90
+        precondition(online.bufferCaption == "缓冲 3 秒")
+        online.localURL = url
+        precondition(online.bufferCaption == nil && make().bufferCaption == nil)
+        print("Player buffer caption passed: online, seek, media end and offline")
+
         let invalid = make()
         await invalid.start()
         precondition(missing && invalid.shouldDismiss && opened == 0)

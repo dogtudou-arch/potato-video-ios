@@ -40,6 +40,9 @@ struct BufferedTimeline: View {
                     .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
                     .offset(x: played)
             }
+            // Lower only the visible track. Keep the full 44pt drag area
+            // separate from the playback buttons directly underneath.
+            .offset(y: 8)
             .frame(width: bounds.size.width, height: bounds.size.height)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)

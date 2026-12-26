@@ -88,19 +88,62 @@ final class OfflineLibrary: NSObject, ObservableObject {
         }
         let row = SavedEpisode(video: video, episode: ep)
         items.insert(row, at: 0)
+        if ep.isPlaylist && reconcile(row.id) { return false }
+        guard let task = prepareTask(for: row) else { fail(row.id, "片源不支持下载"); return false }
+        persist()
+        task.resume()
+        return true
+    }
+
+    private func prepareTask(for row: SavedEpisode) -> URLSessionTask? {
+        let ep = row.episode
         let task: URLSessionTask?
         if ep.isPlaylist {
-            if reconcile(row.id) { return false }
-            let config = AVAssetDownloadConfiguration(asset: AVURLAsset(url: ep.url), title: video.title + " " + ep.name)
+            let config = AVAssetDownloadConfiguration(asset: AVURLAsset(url: ep.url), title: row.video.title + " " + ep.name)
             task = hls.makeAssetDownloadTask(downloadConfiguration: config)
         } else {
             task = direct.downloadTask(with: ep.url)
         }
-        guard let task else { fail(row.id, "片源不支持下载"); return false }
+        guard let task else { return nil }
         task.taskDescription = row.id
         tasks[row.id] = task
+        return task
+    }
+
+    func retryCandidates(ids: Set<String>) -> [SavedEpisode] {
+        storage.retryCandidates(ids: ids, from: items).filter { tasks[$0.id] == nil }
+    }
+
+    @MainActor func retry(ids: Set<String>) async -> Bool {
+        guard !ids.isEmpty, UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return false }
+        // Authorization can suspend. Re-read the selected rows and scan the
+        // system HLS library only once, even for a full season of retries.
+        let candidates = retryCandidates(ids: ids)
+        let packages = candidates.contains { $0.episode.isPlaylist } ? media.completedPackages() : [:]
+        var prepared = [URLSessionTask]()
+        for old in candidates {
+            guard let i = items.firstIndex(where: { $0.id == old.id }),
+                  !reconcile(old.id, using: packages) else { continue }
+            // Keep the position, but give callbacks from the old task no
+            // way to overwrite the new transfer's progress or completion.
+            let row = SavedEpisode(video: old.video, episode: old.episode)
+            guard let task = prepareTask(for: row) else {
+                items[i].error = "片源不支持下载"
+                continue
+            }
+            do {
+                try storage.deleteFiles([old.pendingPath].compactMap { $0 } + (old.copies ?? []),
+                                        owner: old.id, rows: items)
+            } catch {
+                tasks.removeValue(forKey: row.id)?.cancel()
+                items[i].error = "未能清理之前的下载，请稍后重试"
+                continue
+            }
+            items[i] = row
+            prepared.append(task)
+        }
         persist()
-        task.resume()
+        for task in prepared { task.resume() }
         return true
     }
 

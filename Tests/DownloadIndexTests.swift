@@ -173,5 +173,26 @@ struct DownloadIndexTests {
         precondition(index.states(for: season, in: [ready]).isEmpty)
         precondition(index.states(for: remake, in: [ready]).isEmpty)
         print("Download states passed: source and label changes, priority, retry, seasons and remakes")
+
+        var duplicate = row(alternate, "EP005")
+        duplicate.error = "连接超时"
+        var nextSeason = row(season, "第5集")
+        nextSeason.error = "下载中断"
+        let mixed = [nextSeason, verify, failed, downloading, waiting, duplicate, ready, renamed]
+        let allIDs = Set(mixed.map(\.id))
+        precondition(index.retryCandidates(ids: [], from: mixed).isEmpty)
+        precondition(index.retryCandidates(ids: allIDs, from: mixed).map(\.id) == [nextSeason.id, failed.id])
+        precondition(index.retryCandidates(ids: [duplicate.id], from: mixed).map(\.id) == [duplicate.id])
+        precondition(index.retryCandidates(ids: [missing.id], from: [missing]).map(\.id) == [missing.id])
+
+        // Re-evaluate the same selection when another source finishes or joins the queue.
+        let selection: Set<String> = [renamed.id]
+        precondition(index.retryCandidates(ids: selection, from: [renamed]).map(\.id) == [renamed.id])
+        precondition(index.retryCandidates(ids: selection, from: [renamed, ready]).isEmpty)
+        precondition(index.retryCandidates(ids: selection, from: [row(video, "第1集"), renamed]).isEmpty)
+        precondition(index.retryCandidates(ids: selection, from: [failed]).isEmpty)
+        renamed.error = nil
+        precondition(index.retryCandidates(ids: selection, from: [renamed]).isEmpty)
+        print("Download batch retry passed: mixed selection, stale IDs, alternate sources, duplicates and seasons")
     }
 }

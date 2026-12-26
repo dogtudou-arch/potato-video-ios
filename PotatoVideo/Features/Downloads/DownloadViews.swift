@@ -33,8 +33,10 @@ struct DownloadList: View {
     @State private var selecting = false
     @State private var selected = Set<String>()
     @State private var pendingRemoval: Set<String>?
+    @State private var retrying = false
 
     var body: some View {
+        let retryIDs = Set(downloads.retryCandidates(ids: selected).map(\.id))
         List {
             if downloads.items.isEmpty {
                 Text("暂无下载，可在影片详情页点击「下载选集」").foregroundStyle(.secondary)
@@ -51,6 +53,7 @@ struct DownloadList: View {
                 }
             }
         }
+        .disabled(retrying)
         .navigationTitle("下载管理").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar).tint(MailStyle.green)
         .toolbar {
@@ -59,14 +62,26 @@ struct DownloadList: View {
                     selected.removeAll()
                     selecting.toggle()
                 }
-                .disabled(downloads.items.isEmpty)
+                .disabled(downloads.items.isEmpty || retrying)
             }
             if selecting {
-                ToolbarItem(placement: .bottomBar) {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button(retrying ? "正在重试…" : "批量重试（\(retryIDs.count)）") {
+                        retrying = true
+                        Task { @MainActor in
+                            defer { retrying = false }
+                            if await downloads.retry(ids: retryIDs) {
+                                selected.removeAll()
+                                selecting = false
+                            }
+                        }
+                    }
+                    .disabled(retrying || retryIDs.isEmpty)
+                    Spacer()
                     Button("删除（\(selected.count)）", role: .destructive) {
                         pendingRemoval = selected
                     }
-                    .disabled(selected.isEmpty)
+                    .disabled(selected.isEmpty || retrying)
                     .tint(.red)
                 }
             }

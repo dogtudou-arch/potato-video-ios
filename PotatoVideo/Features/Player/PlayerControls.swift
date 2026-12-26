@@ -81,8 +81,36 @@ import SwiftUI
         .accessibilityValue(target?.name ?? "")
     }
 
+    @ViewBuilder private var playbackTime: some View {
+        let elapsed = session.time(session.currentTime)
+        let total = session.time(session.duration)
+        let time = Text(verbatim: "\(elapsed) / \(total)")
+            .font(.system(size: 13).monospacedDigit())
+            .lineLimit(1).minimumScaleFactor(0.7)
+        if let caption = session.bufferCaption {
+            let buffer = Text(verbatim: caption)
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(Color.white.opacity(0.62))
+                .lineLimit(1)
+                .frame(minWidth: 60, alignment: .leading)
+            // Keep the time and buffer inline whenever possible. On a narrow
+            // portrait screen, both lines still fit inside the 44pt control row.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) { time; buffer }
+                HStack(spacing: 4) {
+                    Text(verbatim: "\(elapsed)/\(total)")
+                        .font(.system(size: 12).monospacedDigit())
+                    buffer
+                }
+                VStack(spacing: 1) { time; buffer }
+            }
+        } else {
+            time
+        }
+    }
+
     private var bottomCurtain: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             BufferedTimeline(value: Binding(
                 get: { session.duration > 0 ? session.currentTime / session.duration : 0 },
                 set: { session.currentTime = $0 * session.duration }
@@ -104,10 +132,7 @@ import SwiftUI
                 if session.queue.previous != nil || session.queue.next != nil {
                     episodeButton(session.queue.next, symbol: "forward.end.fill", label: "下一集")
                 }
-                Text(session.time(session.currentTime) + " / " + session.time(session.duration))
-                    .font(.system(size: 13, design: .monospaced))
-                    .lineLimit(1).minimumScaleFactor(0.7)
-                    .padding(.leading, 6)
+                playbackTime.padding(.horizontal, 3)
                 Spacer(minLength: 0)
                 if !session.queue.localOnly && session.localURL == nil && session.player != nil {
                     Button {
@@ -138,8 +163,6 @@ import SwiftUI
             .foregroundStyle(.white)
         }
         .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
     }
 

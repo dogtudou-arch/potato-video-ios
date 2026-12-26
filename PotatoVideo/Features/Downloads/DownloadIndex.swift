@@ -78,16 +78,7 @@ struct DownloadIndex {
             guard matches else { continue }
             let key = VideoGroup.bookmarkKey(row.episode)
             guard wanted == nil || key == wanted else { continue }
-            let kind: DownloadEpisodeState.Kind
-            if media.file(row.path) != nil {
-                kind = .saved
-            } else if row.verifyOnly == true {
-                kind = .verify
-            } else if row.error != nil || row.path != nil {
-                kind = .retry
-            } else {
-                kind = .queued
-            }
+            let kind = stateKind(of: row)
             if let existing = result[key] {
                 if existing.kind.rawValue > kind.rawValue { continue }
                 if existing.kind == kind && (existing.row.video.id == video.id || row.video.id != video.id) {
@@ -97,6 +88,32 @@ struct DownloadIndex {
             result[key] = DownloadEpisodeState(row: row, kind: kind)
         }
         return result
+    }
+
+    private func stateKind(of row: SavedEpisode) -> DownloadEpisodeState.Kind {
+        if media.file(row.path) != nil { return .saved }
+        if row.verifyOnly == true { return .verify }
+        if row.error != nil || row.path != nil { return .retry }
+        return .queued
+    }
+
+    // The toolbar count and the actual retry use the same selection rules.
+    // A failed copy on another source must never replace the chosen row.
+    func retryCandidates(ids: Set<String>, from rows: [SavedEpisode]) -> [SavedEpisode] {
+        guard !ids.isEmpty else { return [] }
+        let candidates = rows.filter { ids.contains($0.id) && stateKind(of: $0) == .retry }
+        guard !candidates.isEmpty else { return [] }
+        let grouped = Dictionary(grouping: rows) { VideoGroup.bookmarkKey($0.episode) }
+        var chosen = [String: [Video]]()
+        return candidates.filter { row in
+            let key = VideoGroup.bookmarkKey(row.episode)
+            if chosen[key]?.contains(where: { VideoGroup.sameWork($0, row.video) }) == true { return false }
+            if grouped[key]?.contains(where: {
+                $0.id != row.id && VideoGroup.sameWork($0.video, row.video) && stateKind(of: $0) != .retry
+            }) == true { return false }
+            chosen[key, default: []].append(row.video)
+            return true
+        }
     }
 
     // Snapshot by ID. A progress update or a newly inserted row cannot change
@@ -130,6 +147,7 @@ struct DownloadIndex {
 
     // Files used by a different row may be the only valid offline copy of that work.
     func deleteFiles(_ paths: [String], owner: String, rows: [SavedEpisode]) throws {
+        guard !paths.isEmpty else { return }
         let reserved = Set(rows.filter { $0.id != owner }.flatMap {
             [$0.path, $0.pendingPath].compactMap { $0 } + ($0.copies ?? [])
         })

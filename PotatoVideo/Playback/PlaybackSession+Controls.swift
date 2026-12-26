@@ -66,6 +66,17 @@ extension PlaybackSession {
         scheduleHide()
     }
 
+    // bufferedUntil is the end of the continuous loaded range at the
+    // playhead. It does not include disconnected ranges or the next episode.
+    var bufferCaption: String? {
+        guard !queue.localOnly, localURL == nil, !episode.url.isFileURL else { return nil }
+        guard !seeking, pendingTarget == nil, !transport.switching,
+              currentTime.isFinite, currentTime >= 0, bufferedUntil.isFinite else { return "缓冲 – 秒" }
+        let end = duration.isFinite && duration > 0 ? min(duration, bufferedUntil) : bufferedUntil
+        let seconds = Int(exactly: max(0, end - currentTime).rounded(.down)) ?? 0
+        return "缓冲 \(seconds) 秒"
+    }
+
     func time(_ seconds: Double) -> String {
         guard seconds.isFinite && seconds >= 0 else { return "00:00" }
         let value = Int(seconds)
