@@ -39,9 +39,71 @@ struct DownloadList: View {
     @State private var now = Date()
 
     var body: some View {
+        downloadList
+            .alert("移除这项下载？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
+                Button("移除", role: .destructive) { downloads.remove(item) }
+                Button("返回", role: .cancel) {}
+            } message: { item in Text(item.video.title + " · " + item.episode.name + ((item.copies ?? []).isEmpty ? "" : "（含全部副本）")) }
+            .alert("删除已选下载？", isPresented: Binding(
+                get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+            ), presenting: pendingRemoval) { ids in
+                Button("删除 \(ids.count) 项", role: .destructive) {
+                    selected = downloads.remove(ids: ids)
+                    selecting = !selected.isEmpty
+                }
+                Button("取消", role: .cancel) {}
+            } message: { ids in
+                Text("已选 \(ids.count) 项。正在下载的任务将取消，本机文件和重复副本将一并删除。")
+            }
+            .fullScreenCover(item: $playing) { row in PlayerScreen(video: row.video, episode: row.episode, download: row) }
+    }
+
+    private var downloadList: some View {
+        managedRows
+            .alert("重新连接这集？", isPresented: Binding(
+                get: { stalled != nil }, set: { if !$0 { stalled = nil } }
+            ), presenting: stalled) { item in
+                Button("重新连接") {
+                    reconnecting.insert(item.id)
+                    Task { @MainActor in
+                        await downloads.reconnect(item)
+                        reconnecting.remove(item.id)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("将重新获取本集的下载地址，未完成的部分可能要重新下载。如果原任务已恢复，就继续原任务。")
+            }
+            .alert("清理重复副本？", isPresented: Binding(get: { cleanup != nil }, set: { if !$0 { cleanup = nil } }), presenting: cleanup) { item in
+                Button("仅清理重复副本", role: .destructive) { downloads.removeCopies(item) }
+                Button("取消", role: .cancel) { }
+            } message: { _ in Text("保留当前播放用的主文件，只移除同一集的重复文件。建议先确认可以离线播放。") }
+            .alert("下载管理", isPresented: Binding(get: { downloads.fileError != nil }, set: { if !$0 { downloads.fileError = nil } })) {
+                Button("好") { downloads.fileError = nil }
+            } message: { Text(downloads.fileError ?? "") }
+    }
+
+    private var managedRows: some View {
         let ids = downloads.items.map(\.id)
-        let allSelected = !ids.isEmpty && selected.isSuperset(of: ids)
-        let retryIDs = Set(downloads.retryCandidates(ids: selected).map(\.id))
+        return rows
+            .toolbar { selectionToolbar }
+            .onChange(of: ids) { ids in
+                selected.formIntersection(ids)
+                if ids.isEmpty { selecting = false }
+            }
+            .onAppear { downloads.restoreExisting() }
+            .task {
+                while !Task.isCancelled {
+                    if downloads.items.contains(where: { $0.error == nil && $0.path == nil }) {
+                        downloads.refreshProgress()
+                        now = Date()
+                    }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+            }
+    }
+
+    private var rows: some View {
         List {
             if downloads.items.isEmpty {
                 Text("暂无下载，可在影片详情页点击「下载选集」").foregroundStyle(.secondary)
@@ -61,93 +123,46 @@ struct DownloadList: View {
         .disabled(retrying)
         .navigationTitle("下载管理").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar).tint(MailStyle.green)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if selecting {
-                    Button(allSelected ? "取消全选" : "全选") {
-                        selected = allSelected ? [] : Set(ids)
-                    }
-                    .disabled(ids.isEmpty || retrying)
-                }
-                Button(selecting ? "取消" : "选择") {
-                    selected.removeAll()
-                    selecting.toggle()
-                }
-                .disabled(downloads.items.isEmpty || retrying)
-            }
+    }
+
+    @ToolbarContentBuilder private var selectionToolbar: some ToolbarContent {
+        let ids = downloads.items.map(\.id)
+        let allSelected = !ids.isEmpty && selected.isSuperset(of: ids)
+        let retryIDs = Set(downloads.retryCandidates(ids: selected).map(\.id))
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
             if selecting {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button(retrying ? "正在重试…" : "批量重试（\(retryIDs.count)）") {
-                        retrying = true
-                        Task { @MainActor in
-                            defer { retrying = false }
-                            if await downloads.retry(ids: retryIDs) {
-                                selected.removeAll()
-                                selecting = false
-                            }
+                Button(allSelected ? "取消全选" : "全选") {
+                    selected = allSelected ? [] : Set(ids)
+                }
+                .disabled(ids.isEmpty || retrying)
+            }
+            Button(selecting ? "取消" : "选择") {
+                selected.removeAll()
+                selecting.toggle()
+            }
+            .disabled(downloads.items.isEmpty || retrying)
+        }
+        if selecting {
+            ToolbarItemGroup(placement: .bottomBar) {
+                Button(retrying ? "正在重试…" : "批量重试（\(retryIDs.count)）") {
+                    retrying = true
+                    Task { @MainActor in
+                        defer { retrying = false }
+                        if await downloads.retry(ids: retryIDs) {
+                            selected.removeAll()
+                            selecting = false
                         }
                     }
-                    .disabled(retrying || retryIDs.isEmpty)
-                    Spacer()
-                    Button("删除（\(selected.count)）", role: .destructive) {
-                        pendingRemoval = selected
-                    }
-                    .disabled(selected.isEmpty || retrying)
-                    .tint(.red)
                 }
-            }
-        }
-        .onChange(of: ids) { ids in
-            selected.formIntersection(ids)
-            if ids.isEmpty { selecting = false }
-        }
-        .onAppear { downloads.restoreExisting() }
-        .task {
-            while !Task.isCancelled {
-                if downloads.items.contains(where: { $0.error == nil && $0.path == nil }) {
-                    downloads.refreshProgress()
-                    now = Date()
+                .disabled(retrying || retryIDs.isEmpty)
+                Spacer()
+                Button("删除（\(selected.count)）", role: .destructive) {
+                    pendingRemoval = selected
                 }
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                .disabled(selected.isEmpty || retrying)
+                .tint(.red)
             }
         }
-        .alert("重新连接这集？", isPresented: Binding(
-            get: { stalled != nil }, set: { if !$0 { stalled = nil } }
-        ), presenting: stalled) { item in
-            Button("重新连接") {
-                reconnecting.insert(item.id)
-                Task { @MainActor in
-                    await downloads.reconnect(item)
-                    reconnecting.remove(item.id)
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("将重新获取本集的下载地址，未完成的部分可能要重新下载。如果原任务已恢复，就继续原任务。")
-        }
-        .alert("清理重复副本？", isPresented: Binding(get: { cleanup != nil }, set: { if !$0 { cleanup = nil } }), presenting: cleanup) { item in
-            Button("仅清理重复副本", role: .destructive) { downloads.removeCopies(item) }
-            Button("取消", role: .cancel) { }
-        } message: { _ in Text("保留当前播放用的主文件，只移除同一集的重复文件。建议先确认可以离线播放。") }
-        .alert("下载管理", isPresented: Binding(get: { downloads.fileError != nil }, set: { if !$0 { downloads.fileError = nil } })) {
-            Button("好") { downloads.fileError = nil }
-        } message: { Text(downloads.fileError ?? "") }
-        .alert("移除这项下载？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
-            Button("移除", role: .destructive) { downloads.remove(item) }
-            Button("返回", role: .cancel) {}
-        } message: { item in Text(item.video.title + " · " + item.episode.name + ((item.copies ?? []).isEmpty ? "" : "（含全部副本）")) }
-        .alert("删除已选下载？", isPresented: Binding(
-            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
-        ), presenting: pendingRemoval) { ids in
-            Button("删除 \(ids.count) 项", role: .destructive) {
-                selected = downloads.remove(ids: ids)
-                selecting = !selected.isEmpty
-            }
-            Button("取消", role: .cancel) {}
-        } message: { ids in
-            Text("已选 \(ids.count) 项。正在下载的任务将取消，本机文件和重复副本将一并删除。")
-        }
-        .fullScreenCover(item: $playing) { row in PlayerScreen(video: row.video, episode: row.episode, download: row) }
     }
 
     private func selectionRow(_ item: SavedEpisode) -> some View {
