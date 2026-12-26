@@ -1,5 +1,7 @@
 import AVFoundation
 import Combine
+import Network
+import UIKit
 import Foundation
 
 // Both download delegates run on the main queue. Keep system-managed HLS assets in place.
@@ -20,6 +22,9 @@ final class OfflineLibrary: NSObject, ObservableObject {
     private var rates = [String: TransferRate]()
     private var completions = [String: () -> Void]()
     private var finishedEvents = Set<String>()
+    private let monitor = NWPathMonitor()
+    private var checkingRecovery = false
+    private var checkedLostTasks = Set<String>()
     private static func configuration(_ id: String) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.background(withIdentifier: id)
         configuration.isDiscretionary = false
@@ -36,6 +41,10 @@ final class OfflineLibrary: NSObject, ObservableObject {
         items = storage.load()
         restoreExisting()
         reconnectTasks()
+        monitor.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor in self?.recoverInterrupted() }
+        }
+        monitor.start(queue: .main)
     }
 
     // Background sessions survive app relaunch. Match callbacks by the
@@ -51,8 +60,9 @@ final class OfflineLibrary: NSObject, ObservableObject {
                         }
                         guard task.state == .running || task.state == .suspended,
                               let i = self.items.firstIndex(where: { $0.id == id }),
-                              self.items[i].error == nil, self.items[i].path == nil,
-                              self.items[i].verifyOnly != true else { continue }
+                              self.items[i].error == nil || self.items[i].error == "下载中断",
+                              self.items[i].path == nil, self.items[i].verifyOnly != true else { continue }
+                        self.items[i].error = nil
                         self.tasks[id] = task
                         if self.items[i].lastActivity == nil { self.items[i].lastActivity = Date() }
                         self.items[i].awaitingStart = nil
@@ -100,10 +110,85 @@ final class OfflineLibrary: NSObject, ObservableObject {
         if active {
             lastSample = .distantPast
             refreshProgress()
+            Task { @MainActor in recoverInterrupted() }
         } else {
             timer?.invalidate()
             timer = nil
             persist()
+        }
+    }
+
+    @MainActor private var canRestoreOnWiFi: Bool {
+        let network = monitor.currentPath
+        return ready && foreground && UIApplication.shared.applicationState == .active &&
+            network.status == .satisfied && network.usesInterfaceType(.wifi) &&
+            !network.isExpensive && !network.isConstrained
+    }
+
+    // After some in-place upgrades iOS returns only a subset of the old IDs.
+    // Check the session again before using a partial package. Do not restart
+    // failed, cancelled, stale, previously recovered, or manually removed rows.
+    @MainActor private func recoverInterrupted() {
+        guard canRestoreOnWiFi, !checkingRecovery else { return }
+        let candidates = items.filter { row in
+            row.episode.isPlaylist && row.canRecover(at: Date()) &&
+                tasks[row.id] == nil && !checkedLostTasks.contains(row.id)
+        }
+        guard !candidates.isEmpty else { return }
+        checkingRecovery = true
+        Task { @MainActor in
+            defer { checkingRecovery = false }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard canRestoreOnWiFi, UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return }
+            let active = await hls.allTasks.filter { $0.state == .running || $0.state == .suspended }
+            let media = self.media
+            let (completed, samples) = await Task.detached(priority: .utility) {
+                let keys = Set(candidates.map { $0.episode.url.absoluteString })
+                var since = [String: Date]()
+                var paths = [String: String]()
+                for item in candidates {
+                    let key = item.episode.url.absoluteString
+                    since[key] = item.startedAt
+                    paths[key] = item.pendingPath
+                }
+                return (media.completedPackages(), media.transferSamples(for: keys, since: since, knownPaths: paths))
+            }.value
+            guard canRestoreOnWiFi else { return }
+            var resumed = [SavedEpisode]()
+            let selected = Set(retryCandidates(ids: Set(candidates.map(\.id))).map(\.id))
+            for candidate in candidates where selected.contains(candidate.id) {
+                let id = candidate.id
+                checkedLostTasks.insert(id)
+                guard let i = items.firstIndex(where: { $0.id == id }), items[i].canRecover(at: Date()),
+                      tasks[id] == nil, !reconcile(id, using: completed) else { continue }
+                if let task = active.first(where: { $0.taskDescription == id }) {
+                    items[i].error = nil
+                    tasks[id] = task
+                    continue
+                }
+                let url = candidate.episode.url
+                guard !active.contains(where: { ($0 as? AVAssetDownloadTask)?.urlAsset.url == url }),
+                      !items.contains(where: { $0.id != id && $0.pending && $0.episode.url == url }),
+                      let row = items[i].recovery(from: samples[url.absoluteString]) else { continue }
+                items[i] = row
+                resumed.append(row)
+            }
+            // Try one saved partial and one waiting episode before stale system
+            // retries. Do not displace a transfer that is actually receiving data.
+            var priority = resumed.sorted { ($0.downloadedBytes ?? 0) > ($1.downloadedBytes ?? 0) }
+            if let empty = priority.firstIndex(where: { $0.downloadedBytes == nil }), empty > 1 {
+                let firstEmpty = priority.remove(at: empty)
+                priority.insert(firstEmpty, at: 1)
+            }
+            for (rank, row) in priority.enumerated() {
+                if let i = items.firstIndex(where: { $0.id == row.id }) {
+                    items[i].queuePosition = rank - priority.count
+                }
+            }
+            persist()
+            let live = items.filter { $0.pending && !$0.queued }
+            let recent = live.contains { $0.receivedData == true && $0.secondsWithoutData(at: Date()) < 15 }
+            schedule(preferred: recent ? nil : priority.first?.id)
         }
     }
 
@@ -145,7 +230,7 @@ final class OfflineLibrary: NSObject, ObservableObject {
                         continue
                     }
                     items[i].awaitingStart = nil
-                    items[i].startedAt = now
+                    if items[i].recovering != true || items[i].pendingPath == nil { items[i].startedAt = now }
                 }
                 guard let task = tasks[id] else { continue }
                 if items[i].queued || task.state == .suspended {
@@ -255,7 +340,20 @@ final class OfflineLibrary: NSObject, ObservableObject {
         let ep = row.episode
         let task: URLSessionTask?
         if ep.isPlaylist {
-            let config = AVAssetDownloadConfiguration(asset: AVURLAsset(url: ep.url), title: row.video.title + " " + ep.name)
+            let asset: AVURLAsset
+            if row.recovering == true {
+                var url = ep.url
+                if let path = row.pendingPath {
+                    guard let partial = media.file(path) else { return nil }
+                    url = partial
+                }
+                asset = AVURLAsset(url: url, options: [AVURLAssetAllowsCellularAccessKey: false,
+                                                       AVURLAssetAllowsExpensiveNetworkAccessKey: false,
+                                                       AVURLAssetAllowsConstrainedNetworkAccessKey: false])
+            } else {
+                asset = AVURLAsset(url: ep.url)
+            }
+            let config = AVAssetDownloadConfiguration(asset: asset, title: row.video.title + " " + ep.name)
             task = hls.makeAssetDownloadTask(downloadConfiguration: config)
         } else {
             task = direct.downloadTask(with: ep.url)
@@ -488,6 +586,7 @@ final class OfflineLibrary: NSObject, ObservableObject {
         ready = true
         refreshRates()
         schedule()
+        if restoring { Task { @MainActor in recoverInterrupted() } }
         if restoring || (!tasks.isEmpty && Date().timeIntervalSince(lastSave) >= 15) { persist() }
         acknowledgeEvents()
     }
@@ -516,7 +615,9 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo location: URL) {
-        finish(assetDownloadTask, location)
+        // Cancellation may also supply a partial destination. Commit only
+        // after didCompleteWithError has validated the outcome.
+        urlSession(session, assetDownloadTask: assetDownloadTask, willDownloadTo: location)
     }
 
     func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
@@ -552,7 +653,8 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
         defer { schedule() }
         guard let i = items.firstIndex(where: { $0.id == id }), items[i].file == nil else { return }
         if items[i].episode.isPlaylist {
-            if error == nil, let local = media.file(items[i].pendingPath) {
+            if error == nil, let local = media.file(items[i].pendingPath),
+               items[i].recovering != true || AVURLAsset(url: local).assetCache?.isPlayableOffline == true {
                 finish(task, local)
                 return
             }
@@ -564,7 +666,9 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
                 return
             }
         }
-        if let status = (task.response as? HTTPURLResponse)?.statusCode, status >= 400 {
+        if items[i].recovering == true, items[i].pendingPath != nil {
+            fail(id, "暂时无法续传，已保留分片")
+        } else if let status = (task.response as? HTTPURLResponse)?.statusCode, status >= 400 {
             fail(id, "片源请求失败（HTTP \(status)），可重试或换源")
         } else {
             fail(id, error?.localizedDescription ?? "未收到有效视频文件")

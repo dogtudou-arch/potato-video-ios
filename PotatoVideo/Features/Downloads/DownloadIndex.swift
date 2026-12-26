@@ -16,6 +16,27 @@ struct SavedEpisode: Identifiable, Codable {
     var queuePosition: Int?
     var awaitingStart: Bool?
     var startedAt: Date?
+    var recovering: Bool?
+
+    func canRecover(at now: Date) -> Bool {
+        guard error == "下载中断", verifyOnly != true, path == nil,
+              recovering != true, let lastActivity else { return false }
+        return (0...7200).contains(now.timeIntervalSince(lastActivity))
+    }
+
+    func recovery(from sample: LocalMedia.TransferSample?) -> SavedEpisode? {
+        guard error == "下载中断", verifyOnly != true, path == nil else { return nil }
+        // If the system lost the file, never silently redownload a partial episode.
+        guard sample != nil || ((downloadedBytes ?? 0) == 0 && progress == 0 && receivedData != true && pendingPath == nil)
+        else { return nil }
+        var result = SavedEpisode.queued(video: video, episode: episode)
+        result.pendingPath = sample?.path
+        result.downloadedBytes = sample?.bytes
+        result.recovering = true
+        result.lastActivity = lastActivity
+        if sample != nil { result.progress = progress }
+        return result
+    }
 
     static func queued(video: Video, episode: Episode) -> Self {
         SavedEpisode(video: video, episode: episode, queuePosition: Int.max, awaitingStart: true)

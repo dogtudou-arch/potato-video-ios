@@ -237,6 +237,26 @@ struct DownloadIndexTests {
         precondition(plan(at(59)).running == [c.id,d.id])
         precondition(plan(at(59)).waiting.isEmpty)
 
+        var lost = row(video, "5")
+        lost.error = "下载中断"
+        lost.lastActivity = at(20)
+        precondition(lost.canRecover(at: at(300)) && !lost.canRecover(at: at(8000)))
+        precondition(lost.recovery(from: nil)?.awaitingStart == true)
+        lost.progress = 0.3
+        precondition(lost.recovery(from: nil) == nil)
+        let sample = LocalMedia.TransferSample(path: "Library/held.movpkg", bytes: 180_000_000, modified: at(50))
+        var held = lost.recovery(from: sample)!
+        precondition(held.id != lost.id && held.pendingPath == sample.path && held.downloadedBytes == sample.bytes)
+        precondition(held.progress == 0.3 && held.queued && held.recovering == true)
+        held.error = "下载中断"
+        precondition(!held.canRecover(at: at(200)))
+        lost.error = "已取消"
+        precondition(!lost.canRecover(at: at(300)) && lost.recovery(from: sample) == nil)
+        lost.error = "下载中断"
+        lost.path = "saved"
+        precondition(!lost.canRecover(at: at(300)) && lost.recovery(from: sample) == nil)
+        print("Interrupted HLS recovery passed: match, byte baseline, no silent restart, single attempt")
+
         var rate = TransferRate()
         rate.sample(100_000_000, at: start)
         precondition(rate.bytesPerSecond(at: start) == nil)

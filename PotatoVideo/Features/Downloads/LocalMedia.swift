@@ -91,6 +91,7 @@ struct LocalMedia {
     }
 
     struct TransferSample {
+        let path: String
         let bytes: Int64
         let modified: Date
     }
@@ -149,7 +150,8 @@ struct LocalMedia {
             bytes += Int64(size)
             modified = max(modified, date)
         }
-        return bytes > 0 ? TransferSample(bytes: bytes, modified: modified) : nil
+        guard bytes > 0, let path = relative(package) else { return nil }
+        return TransferSample(path: path, bytes: bytes, modified: modified)
     }
 
     func deleteFile(_ path: String, owner: String) throws {
