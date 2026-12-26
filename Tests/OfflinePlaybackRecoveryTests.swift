@@ -59,7 +59,9 @@ struct OfflinePlaybackRecoveryTests {
         precondition(sample(145, failed: true, position: 100) == .reconnect)
         recovery = StreamRecovery()
         precondition(sample(0, 6) == .wait && sample(5, 6, canResume: false) == .wait)
-        precondition(sample(19, 6) == .offerRetry)
+        precondition(sample(19, 6, canResume: false) == .offerRetry)
+        precondition(sample(20, 6) == .resume)
+        precondition(sample(21, 6) == .wait && sample(38, 6) == .offerRetry)
         print("Buffer ranges, network policy and bounded reconnect passed")
     }
 

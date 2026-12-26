@@ -111,6 +111,9 @@ struct StreamRecovery {
         let stalled = now - (stalledSince ?? now)
         if !failed, waiting, canResume, ahead >= 4, stalled >= 3, !triedPlaying {
             triedPlaying = true
+            // A late seek can make the existing buffer playable at the
+            // timeout boundary. Give the player time to actually resume.
+            idleSince = now
             return .resume
         }
         // Growing ranges mean the existing request is still working. A
