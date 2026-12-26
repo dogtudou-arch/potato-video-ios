@@ -99,6 +99,7 @@ struct DownloadIndexTests {
         checkQueue(index, video: video)
         checkStates(index, video: video, episode: episode, path: ready)
         try checkCompletedGroups(index, video: video) { try package($0, complete: "YES") }
+        try checkTransferGroups(index, video: video) { try package($0, complete: "YES") }
 
         // Noncontiguous selection: one HLS download, one partial transfer
         // and an owned MP4. Retained rows can reference files in any field.
@@ -233,6 +234,72 @@ struct DownloadIndexTests {
         for item in [first, second] { precondition(index.media.file(item.path) == nil) }
         for item in untouched where item.path != nil { precondition(index.media.file(item.path) != nil) }
         print("Completed download groups passed: legacy rows, order, movies, editions, filters and scoped removal")
+    }
+
+    private static func checkTransferGroups(_ index: DownloadIndex, video: Video,
+                                            package: (String) throws -> String) throws {
+        let now = Date(timeIntervalSinceReferenceDate: 5_000)
+        let alternate = Video(source: Source.all[1], vodID: "alternate", title: "示 例（2026）",
+                              year: "2026年", remarks: "", version: "")
+        let movie = Video(source: Source.all[1], vodID: "movie", title: "电影",
+                          year: "2026", remarks: "", version: "")
+        let film = SavedEpisode.queued(video: movie, episode: row(movie, "正片").episode)
+        var first = row(alternate, "EP001")
+        first.lastActivity = now
+        var tenth = row(video, "第10集")
+        tenth.lastActivity = now.addingTimeInterval(-14)
+        var second = SavedEpisode.queued(video: video, episode: row(video, "第二集").episode)
+        second.queuePosition = 1
+        var failed = row(video, "第3集")
+        failed.error = "下载中断"
+        var checking = row(video, "第4集")
+        checking.verifyOnly = true
+        var completed = row(video, "第5集")
+        completed.path = try package(completed.id)
+        let all = [film, tenth, checking, completed, failed, second, first]
+        let groups = DownloadGroup.transfers(all)
+        precondition(groups.count == 2 && groups[0].isSeries && !groups[1].isSeries)
+        let series = groups[0]
+        precondition(series.id == DownloadGroup.completed(all).first?.id)
+        precondition(series.rows.map(\.id) == [first.id, second.id, failed.id, checking.id, tenth.id])
+        precondition(groups[1].rows.map(\.id) == [film.id])
+        precondition(DownloadGroup.transfers([completed]).isEmpty)
+
+        let speeds = [first.id: 600_000.0, tenth.id: 900_000.0]
+        func rate(_ id: String) -> Double? { speeds[id] ?? 8_000_000 }
+        precondition(Set(series.activeRows.map(\.id)) == [first.id, tenth.id])
+        precondition(series.transferTitle(at: now) == "正在下载 第 1、10 集")
+        precondition(series.remainingSummary == "1 集排队 · 1 集失败 · 1 集待核验")
+        precondition(series.transferTitle(at: now.addingTimeInterval(15)) == "第 1、10 集 · 等待数据")
+        precondition(series.speedLabel(at: now, rate: rate) == "1.5 MB/s")
+        precondition(series.speedLabel(at: now, rate: { _ in nil }) == "测速中…")
+        precondition(series.speedLabel(at: now.addingTimeInterval(1), rate: rate) == "600 KB/s")
+        precondition(series.speedLabel(at: now.addingTimeInterval(15), rate: rate) == "0 KB/s")
+        precondition(groups[1].activeRows.isEmpty && groups[1].speedLabel(at: now, rate: rate) == nil)
+
+        // A completion between selecting and confirming must be excluded from
+        // both selection scopes. New rows must not be included automatically.
+        let selectedFolder = Set(series.rows.map(\.id))
+        let selectedItems: Set<String> = [first.id, failed.id]
+        first.path = try package(first.id)
+        let added = row(video, "第6集")
+        let current = [added, film, tenth, checking, completed, failed, second, first]
+        let refreshed = DownloadGroup.transfers(current)
+        let outside = Set(refreshed.flatMap { $0.rows.map(\.id) })
+        guard let folder = refreshed.first(where: { $0.id == series.id }) else {
+            preconditionFailure("Series identity changed during transfer")
+        }
+        let inside = Set(folder.rows.map(\.id))
+        let batch = selectedFolder.intersection(outside)
+        let individual = selectedItems.intersection(inside)
+        precondition(batch == [second.id, failed.id, checking.id, tenth.id])
+        precondition(individual == [failed.id])
+        precondition(DownloadGroup.completed(current).first?.rows.map(\.id) == [first.id, completed.id])
+        let removal = index.removing(ids: batch, from: current)
+        precondition(removal.failed.isEmpty)
+        precondition(removal.remaining.map(\.id) == [added.id, film.id, completed.id, first.id])
+        precondition(index.media.file(first.path) != nil && index.media.file(completed.path) != nil)
+        print("Transfer groups passed: active first, folder speeds, queued film and completion during selection")
     }
 
     private static func checkProgress(_ index: DownloadIndex, video: Video) {

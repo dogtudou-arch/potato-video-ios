@@ -92,6 +92,13 @@ struct VideoGroup: Identifiable, Sendable {
         pattern: #"(?:全|共|更新至|第)[0-9一二三四五六七八九十百两]+(?:集|话|期)"#
     )
 
+    static func downloadEpisodeNumber(_ episode: Episode) -> Int? {
+        // Keep dates, split episodes, seasons and non-episode units intact.
+        let label = compact(episode.name)
+        guard !label.hasSuffix("话"), !label.hasSuffix("期") else { return nil }
+        return episodeNumber(label)
+    }
+
     static func downloadPosition(_ episode: Episode, of video: Video) -> (work: String?, order: Int?, series: Bool) {
         var label = compact(episode.name)
         if isMovie(label) { return (nil, nil, false) }

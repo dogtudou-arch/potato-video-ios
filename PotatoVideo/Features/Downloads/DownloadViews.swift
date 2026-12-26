@@ -33,10 +33,16 @@ struct DownloadList: View {
     private let folderName: String?
     @State private var page: Page
 
-    init(folder: DownloadGroup? = nil) {
-        folderID = folder?.id
-        folderName = folder?.rows.first?.video.title
-        _page = State(initialValue: folder == nil ? .transfers : .completed)
+    init() {
+        folderID = nil
+        folderName = nil
+        _page = State(initialValue: .transfers)
+    }
+
+    private init(folder: DownloadGroup, page: Page) {
+        folderID = folder.id
+        folderName = folder.rows.first?.video.title
+        _page = State(initialValue: page)
     }
 
     @State private var opened = false
@@ -52,14 +58,11 @@ struct DownloadList: View {
     @State private var now = Date()
 
     private var visibleItems: [SavedEpisode] {
-        if let folderID {
-            return DownloadGroup.completed(downloads.items).first { $0.id == folderID }?.rows ?? []
+        guard let folderID else {
+            return downloads.items.filter { ($0.path != nil) == (page == .completed) }
         }
-        if page == .completed { return downloads.items.filter { $0.path != nil } }
-        let unfinished = downloads.items.filter { $0.path == nil }
-        let running = unfinished.filter { $0.pending && !$0.queued }
-        let waiting = unfinished.filter(\.queued).sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
-        return running + waiting + unfinished.filter { !$0.pending }
+        let groups = page == .transfers ? downloads.transferGroups : DownloadGroup.completed(downloads.items)
+        return groups.first { $0.id == folderID }?.rows ?? []
     }
 
     private var visibleIDs: Set<String> { Set(visibleItems.map(\.id)) }
@@ -174,26 +177,46 @@ struct DownloadList: View {
         .disabled(retrying)
     }
 
-    private var transferRows: some View {
-        let items = visibleItems
+    @ViewBuilder private var transferRows: some View {
+        if folderID == nil {
+            transferShelf
+        } else {
+            let items = visibleItems
+            List(items) { item in transferRow(item) }
+                .disabled(retrying)
+        }
+    }
+
+    private var transferShelf: some View {
+        let groups = downloads.transferGroups
         return List {
-            if items.isEmpty {
+            if groups.isEmpty {
                 Text("暂无下载任务，可在影片详情页点击「下载选集」")
                     .foregroundStyle(.secondary)
             }
-            ForEach(items) { item in
-                if selecting {
-                    selectionRow(item)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        summary(item)
-                        actions(item)
+            ForEach(groups) { group in
+                if let first = group.rows.first {
+                    if group.isSeries {
+                        folderRow(group, first: first)
+                    } else {
+                        transferRow(first)
                     }
-                    .padding(.vertical, 6)
                 }
             }
         }
         .disabled(retrying)
+    }
+
+    @ViewBuilder private func transferRow(_ item: SavedEpisode) -> some View {
+        if selecting {
+            selectionRow(item)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                summary(item)
+                actions(item)
+            }
+            .padding(.vertical, 6)
+        }
     }
 
     // Groups are a view over the current rows. Keep selection as file IDs, so
@@ -230,14 +253,25 @@ struct DownloadList: View {
         }
     }
 
+    private func folderLabel(_ group: DownloadGroup, first: SavedEpisode) -> DownloadShelfLabel {
+        if page == .transfers {
+            let kind = DownloadShelfLabel.Kind.transfers(
+                active: group.transferTitle(at: now),
+                speed: downloads.speedLabel(for: group, at: now),
+                remaining: group.remainingSummary
+            )
+            return DownloadShelfLabel(item: first, kind: kind)
+        }
+        return DownloadShelfLabel(item: first, kind: .series(group.rows.count))
+    }
+
     @ViewBuilder private func folderRow(_ group: DownloadGroup, first: SavedEpisode) -> some View {
-        let ids = Set(group.rows.map(\.id))
-        let label = DownloadShelfLabel(item: first, kind: .series(group.rows.count))
+        let label = folderLabel(group, first: first)
         if selecting {
-            shelfSelection(ids: ids, label: label)
+            shelfSelection(ids: Set(group.rows.map(\.id)), label: label)
         } else {
-            NavigationLink(destination: DownloadList(folder: group)) { label }
-                .accessibilityHint("打开已下载的剧集")
+            NavigationLink(destination: DownloadList(folder: group, page: page)) { label }
+                .accessibilityHint(page == .transfers ? "查看各集下载进度" : "打开已下载的剧集")
         }
     }
 
@@ -361,10 +395,13 @@ struct DownloadList: View {
 
     private func summary(_ item: SavedEpisode) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(item.video.title).font(.headline)
+            if folderID == nil { Text(item.video.title).font(.headline) }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(item.episode.name + " · " + item.status(at: now))
-                    .font(.subheadline).foregroundStyle(.secondary)
+                let episode = item.episode.name
+                let name = episode.isEmpty ? "正片" : episode
+                Text(name + " · " + item.status(at: now))
+                    .font(folderID == nil ? .subheadline : .body.weight(.medium))
+                    .foregroundStyle(folderID == nil ? Color.secondary : Color.primary)
                 if item.pending && !item.queued, let speed = downloads.speedLabel(for: item, at: now) {
                     Spacer(minLength: 0)
                     Text(speed).font(.subheadline.weight(.semibold)).monospacedDigit()
@@ -426,7 +463,10 @@ struct DownloadList: View {
 }
 
 private struct DownloadShelfLabel: View {
-    enum Kind { case series(Int), movie, episode }
+    enum Kind {
+        case series(Int), movie, episode
+        case transfers(active: String?, speed: String?, remaining: String?)
+    }
     let item: SavedEpisode
     let kind: Kind
 
@@ -444,16 +484,40 @@ private struct DownloadShelfLabel: View {
         switch kind {
         case let .series(count): note = "已下载 \(count) 集"
         case .movie: note = item.episode.name.isEmpty ? "正片" : item.episode.name
-        case .episode: return ""
+        case .episode, .transfers: return ""
         }
         return [year, note].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     @ViewBuilder private var icon: some View {
         switch kind {
-        case .series: tile("folder.fill", color: MailStyle.green)
+        case .series, .transfers: tile("folder.fill", color: MailStyle.green)
         case .movie: tile("film.fill", color: .indigo)
         case .episode: EmptyView()
+        }
+    }
+
+    @ViewBuilder private var details: some View {
+        if case let .transfers(active, speed, remaining) = kind {
+            if let active {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(verbatim: active).font(.subheadline).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if let speed {
+                        Text(verbatim: speed).font(.subheadline.weight(.semibold)).monospacedDigit()
+                            .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
+                            .foregroundStyle(MailStyle.green)
+                            .accessibilityLabel("本剧合计下载速度 \(speed)")
+                    }
+                }
+            }
+            if let remaining {
+                Text(verbatim: remaining).font(active == nil ? .subheadline : .caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if !subtitle.isEmpty {
+            Text(verbatim: subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
@@ -470,9 +534,7 @@ private struct DownloadShelfLabel: View {
             icon
             VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: title).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
-                if !subtitle.isEmpty {
-                    Text(verbatim: subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                }
+                details
             }
         }
         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)

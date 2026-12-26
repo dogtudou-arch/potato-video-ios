@@ -9,7 +9,18 @@ final class OfflineLibrary: NSObject, ObservableObject {
     static let shared = OfflineLibrary()
     private let storage = DownloadIndex()
     private var media: LocalMedia { storage.media }
-    @Published private(set) var items = [SavedEpisode]()
+    @Published private(set) var items = [SavedEpisode]() {
+        didSet { transferFolders = nil }
+    }
+    // One projection shared by the list, the pushed folder and the selection
+    // toolbar. Reading the speed every three seconds never re-sorts the rows.
+    private var transferFolders: [DownloadGroup]?
+    var transferGroups: [DownloadGroup] {
+        if let transferFolders { return transferFolders }
+        let groups = DownloadGroup.transfers(items)
+        transferFolders = groups
+        return groups
+    }
     @Published var fileError: String?
     private var tasks = [String: URLSessionTask]()
     private var sessionsRestoring = 2
@@ -259,11 +270,11 @@ final class OfflineLibrary: NSObject, ObservableObject {
     }
 
     func speedLabel(for row: SavedEpisode, at now: Date) -> String? {
-        guard row.pending, !row.queued else { return nil }
-        let sampled = rates[row.id]?.bytesPerSecond(at: now)
-        if row.secondsWithoutData(at: now) >= 15 { return "0 KB/s" }
-        if let sampled, sampled > 0 { return TransferRate.label(sampled) }
-        return "测速中…"
+        TransferRate.summary(for: [row], at: now) { rates[$0]?.bytesPerSecond(at: now) }
+    }
+
+    func speedLabel(for group: DownloadGroup, at now: Date) -> String? {
+        group.speedLabel(at: now) { rates[$0]?.bytesPerSecond(at: now) }
     }
 
     func states(for video: Video) -> [String: DownloadEpisodeState] {

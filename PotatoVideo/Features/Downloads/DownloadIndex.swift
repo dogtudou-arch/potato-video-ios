@@ -133,7 +133,7 @@ struct SavedEpisode: Identifiable, Codable {
     var file: URL? { LocalMedia.shared.file(path) }
 }
 
-// A presentation-only view of completed rows. Preserve original row IDs,
+// A presentation-only view of each page. Preserve original row IDs,
 // paths and source choices for playback, selection and deletion.
 struct DownloadGroup: Identifiable {
     let id: String
@@ -155,7 +155,59 @@ struct DownloadGroup: Identifiable {
     }
 
     static func completed(_ items: [SavedEpisode]) -> [DownloadGroup] {
-        let entries = items.filter { $0.path != nil }.map { row in
+        groups(in: items, completed: true)
+    }
+
+    static func transfers(_ items: [SavedEpisode]) -> [DownloadGroup] {
+        // Keep active titles first, then queued titles in queue order. Speed
+        // changes must not move a folder while the user is tapping it.
+        groups(in: items, completed: false).sorted { $0.priority < $1.priority }
+    }
+
+    private var priority: (Int, Int) {
+        if rows.contains(where: { $0.pending && !$0.queued }) { return (0, 0) }
+        let waiting = rows.filter(\.queued).compactMap(\.queuePosition)
+        if let place = waiting.min() { return (1, place) }
+        return (2, 0)
+    }
+
+    var activeRows: [SavedEpisode] { rows.filter { $0.pending && !$0.queued } }
+
+    func speedLabel(at now: Date, rate: (String) -> Double?) -> String? {
+        TransferRate.summary(for: activeRows, at: now, rate: rate)
+    }
+
+    func transferTitle(at now: Date) -> String? {
+        let active = activeRows
+        guard !active.isEmpty else { return nil }
+        let numbers = active.compactMap { VideoGroup.downloadEpisodeNumber($0.episode) }
+        let names: String
+        if numbers.count == active.count {
+            names = "第 " + numbers.map { String($0) }.joined(separator: "、") + " 集"
+        } else {
+            names = active.map(\.episode.name).map { $0.isEmpty ? "正片" : $0 }.joined(separator: "、")
+        }
+        if active.allSatisfy({ $0.secondsWithoutData(at: now) >= 15 }) {
+            return names + " · 等待数据"
+        }
+        return "正在下载 " + names
+    }
+
+    var remainingSummary: String? {
+        let queued = rows.filter(\.queued).count
+        let checking = rows.filter { $0.verifyOnly == true }.count
+        let failed = rows.filter { $0.error != nil && $0.verifyOnly != true }.count
+        var counts = [String]()
+        if queued > 0 { counts.append("\(queued) 集排队") }
+        if failed > 0 { counts.append("\(failed) 集失败") }
+        if checking > 0 { counts.append("\(checking) 集待核验") }
+        return counts.isEmpty ? nil : counts.joined(separator: " · ")
+    }
+
+    private static func groups(in items: [SavedEpisode], completed: Bool) -> [DownloadGroup] {
+        // Identify the work using both pages. If its last numbered episode
+        // finishes, a remaining named extra must still belong to the folder.
+        let entries = items.map { row in
             (row: row, position: VideoGroup.downloadPosition(row.episode, of: row.video))
         }
         // A single numbered episode already belongs in its folder. Unnumbered
@@ -163,7 +215,7 @@ struct DownloadGroup: Identifiable {
         let series = Set(entries.filter { $0.position.series }.compactMap { $0.position.work })
         var order = [String]()
         var buckets = [String: [(row: SavedEpisode, number: Int)]]()
-        for entry in entries {
+        for entry in entries where (entry.row.path != nil) == completed {
             let key: String
             if let work = entry.position.work, series.contains(work) {
                 key = "series:" + work
@@ -205,6 +257,26 @@ struct TransferRate {
         let elapsed = last.0.timeIntervalSince(first.0)
         guard elapsed >= 2 else { return nil }
         return Double(last.1 - first.1) / elapsed
+    }
+
+    // Sum raw, current byte rates once before formatting. A missing sample
+    // differs from a job with no recent writes. Never include old queue rates.
+    static func summary(for rows: [SavedEpisode], at now: Date, rate: (String) -> Double?) -> String? {
+        var any = false
+        var measuring = false
+        var total: Double = 0
+        for row in rows where row.pending && !row.queued {
+            any = true
+            guard row.secondsWithoutData(at: now) < 15 else { continue }
+            if let value = rate(row.id), value.isFinite, value > 0 {
+                total += value
+            } else {
+                measuring = true
+            }
+        }
+        guard any else { return nil }
+        if total == 0 && measuring { return "测速中…" }
+        return label(total)
     }
 
     static func label(_ rate: Double) -> String {
