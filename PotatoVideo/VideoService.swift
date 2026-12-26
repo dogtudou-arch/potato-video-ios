@@ -471,6 +471,15 @@ struct VideoGroup: Identifiable, Sendable {
         return nil
     }
 
+    // A manual skip can choose the next available item. Automatic playback
+    // must not skip a missing numbered episode, especially in Downloads.
+    static func consecutive(_ current: Episode, _ next: Episode) -> Bool {
+        if let n = episodeNumber(compact(current.name)), let m = episodeNumber(compact(next.name)) {
+            return m == n + 1
+        }
+        return current != next
+    }
+
     private static let bonusLabel = try! NSRegularExpression(
         pattern: "预告|預告|花絮|片花|宣传片|先导片|幕后|彩蛋|抢先看|精彩片段|trailer|teaser|preview"
     )

@@ -54,6 +54,11 @@ struct EpisodeQueue {
     let next: Episode?
     let localOnly: Bool
 
+    var autoplayNext: Episode? {
+        guard let next, VideoGroup.consecutive(current, next) else { return nil }
+        return next
+    }
+
     init(_ current: Episode, in episodes: [Episode], localOnly: Bool = false) {
         self.current = current
         self.episodes = episodes
@@ -94,6 +99,7 @@ struct PlayerScreen: View {
     @State private var queue: EpisodeQueue
     private var episode: Episode { queue.current }
     @State private var episodeTarget: Episode?
+    @State private var pendingAutoplay: AVPlayerItem?
     @State private var alternatives: [Video]
     let download: SavedEpisode?
     let onSwitch: (Video, [Episode], [Video]) -> Void
@@ -168,7 +174,10 @@ struct PlayerScreen: View {
         .onDisappear(perform: stop)
         .onChange(of: scenePhase) { phase in
             recovery.suspend()
-            if phase != .active { rememberPosition() }
+            if phase != .active {
+                pendingAutoplay = nil
+                rememberPosition()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
             .receive(on: RunLoop.main)) { event in
@@ -186,13 +195,26 @@ struct PlayerScreen: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification)
             .receive(on: RunLoop.main)) { event in
-            guard let ended = event.object as? AVPlayerItem, ended === player?.currentItem,
-                  !seeking, !transport.switching, pendingTarget == nil else { return }
-            transport.pause()
-            rememberPosition()
+            guard let ended = event.object as? AVPlayerItem,
+                  transport.consumePlaybackEnd(ended, seeking: seeking) else { return }
+            let length = ended.duration.seconds
+            if length.isFinite && length > 0 {
+                duration = length
+                currentTime = length
+                LocalLibrary.shared.save(video, episode, length, length)
+                lastSaved = Date()
+            } else {
+                rememberPosition()
+            }
             showLocalHelp = false
+            showSpinner = false
             controlsVisible = true
             hideTask?.cancel()
+            guard scenePhase == .active, !pickingSource else { return }
+            // History may still be fetching the list when a nearly finished
+            // episode ends. Never carry this intent across a different item.
+            pendingAutoplay = ended
+            if !queue.episodes.isEmpty || queue.localOnly { playNextIfReady() }
         }
         .onReceive(ticker) { _ in tick() }
     }
@@ -277,6 +299,7 @@ struct PlayerScreen: View {
             if !queue.localOnly && localURL == nil && player != nil {
                 Button {
                     hideTask?.cancel()
+                    pendingAutoplay = nil
                     pickingSource = true
                 } label: {
                     SourceBadge(video: video)
@@ -308,6 +331,15 @@ struct PlayerScreen: View {
         }
     }
 
+    @MainActor private func playNextIfReady() {
+        guard let ended = pendingAutoplay else { return }
+        pendingAutoplay = nil
+        guard ended === player?.currentItem, let next = queue.autoplayNext,
+              scenePhase == .active, !pickingSource, !transport.interrupted,
+              !transport.wantsPlayback, !seeking, pendingTarget == nil else { return }
+        transition(to: video, choices: alternatives, newEpisode: next, automatic: true)
+    }
+
     private func episodeButton(_ target: Episode?, symbol: String, label: String) -> some View {
         let enabled = target != nil && player != nil && !seeking && pendingTarget == nil && switchTask == nil
         return Button {
@@ -332,8 +364,9 @@ struct PlayerScreen: View {
     // A source change keeps the exact position and pause state. An explicit
     // episode change plays the target's own bookmark. Neither replaces the
     // old player until a new item has loaded and reached the requested time.
-    @MainActor private func transition(to choice: Video, choices: [Video], newEpisode: Episode?) {
+    @MainActor private func transition(to choice: Video, choices: [Video], newEpisode: Episode?, automatic: Bool = false) {
         guard switchTask == nil, !seeking, let oldTime = transport.beginSwitch() else { return }
+        pendingAutoplay = nil
         currentTime = oldTime
         hideTask?.cancel()
         hintTask?.cancel()
@@ -382,6 +415,7 @@ struct PlayerScreen: View {
                     return
                 }
                 try Task.checkCancellation()
+                if automatic && (scenePhase != .active || transport.interrupted) { return }
                 let length = candidate.currentItem?.duration.seconds ?? 0
                 queue = EpisodeQueue(next, in: list, localOnly: queue.localOnly)
                 video = choice
@@ -437,6 +471,7 @@ struct PlayerScreen: View {
                     episodeButton(queue.previous, symbol: "backward.end.fill", label: "上一集")
                 }
                 Button {
+                    pendingAutoplay = nil
                     guard player != nil else { return }
                     if showLocalHelp || (localURL != nil && transport.failed) {
                         retryLocal(at: currentTime)
@@ -557,6 +592,7 @@ struct PlayerScreen: View {
     }
 
     private func seek(to target: Double) {
+        pendingAutoplay = nil
         guard target.isFinite else { return }
         if localURL != nil && (showLocalHelp || transport.failed) {
             retryLocal(at: target)
@@ -671,10 +707,11 @@ struct PlayerScreen: View {
             return
         }
         let original = video
-        if queue.episodes.isEmpty && !queue.localOnly,
-           let entries = try? await VideoAPI.episodes(for: original),
-           !Task.isCancelled, video.id == original.id, queue.episodes.isEmpty {
+        if queue.episodes.isEmpty && !queue.localOnly {
+            let entries = (try? await VideoAPI.episodes(for: original)) ?? []
+            guard !Task.isCancelled, video.id == original.id, queue.episodes.isEmpty else { return }
             queue = EpisodeQueue(episode, in: entries)
+            playNextIfReady()
         }
     }
 
@@ -686,6 +723,7 @@ struct PlayerScreen: View {
     }
 
     private func stop() {
+        pendingAutoplay = nil
         switchTask?.cancel()
         rememberPosition()
         hideTask?.cancel()

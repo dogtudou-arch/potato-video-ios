@@ -383,7 +383,7 @@ private struct SettingsPanelView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                        Text("当前版本 · \(platform) \(version)").font(.subheadline)
+                        Text((Bundle.main.object(forInfoDictionaryKey: "PotatoTrial") as? String) ?? "当前版本 · \(platform) \(version)").font(.subheadline)
                         Spacer(minLength: 4)
                         Button(checking ? "检查中…" : "检查新版本") { Task { await refresh() } }
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(MailStyle.green)

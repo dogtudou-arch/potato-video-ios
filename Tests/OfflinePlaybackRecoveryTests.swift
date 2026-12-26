@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 
 @main
 struct OfflinePlaybackRecoveryTests {
@@ -18,8 +19,54 @@ struct OfflinePlaybackRecoveryTests {
         if CommandLine.arguments.count > 2 {
             let stream = URL(string: CommandLine.arguments[2])!
             await exercise(stream)
-            await switchStreams(local: URL(fileURLWithPath: CommandLine.arguments[1]), stream: stream)
+            let local = URL(fileURLWithPath: CommandLine.arguments[1])
+            await switchStreams(local: local, stream: stream)
+            await naturalEnd(local, next: stream)
+            await naturalEnd(stream, next: local)
         }
+    }
+
+    @MainActor static func naturalEnd(_ first: URL, next: URL) async {
+        let transport = PlaybackTransport()
+        transport.open(first, at: 0)
+        let item = transport.player!.currentItem!
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        item.add(output)
+        let other = AVPlayerItem(url: first)
+        precondition(!transport.consumePlaybackEnd(other, seeking: false))
+        precondition(!transport.consumePlaybackEnd(item, seeking: true))
+        transport.pause()
+        precondition(!transport.consumePlaybackEnd(item, seeking: false))
+        transport.play()
+        transport.beginInterruption()
+        precondition(!transport.consumePlaybackEnd(item, seeking: false))
+        transport.endInterruption(shouldResume: true)
+        // Drive a genuine AVPlayer end-of-playback notification instead of
+        // faking completion by calling the handler at an arbitrary time.
+        item.forwardPlaybackEndTime = CMTime(seconds: 2, preferredTimescale: 600)
+        var accepted = false
+        let observer = NotificationCenter.default.publisher(for: AVPlayerItem.didPlayToEndTimeNotification, object: item)
+            .receive(on: RunLoop.main)
+            .sink { note in
+                guard let ended = note.object as? AVPlayerItem else { return }
+                if transport.consumePlaybackEnd(ended, seeking: false) { accepted = true }
+            }
+        defer { observer.cancel() }
+        for _ in 0..<150 {
+            if accepted { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        precondition(accepted && !transport.playing, "Natural end notification was not accepted")
+        precondition(!transport.consumePlaybackEnd(item, seeking: false))
+        precondition(transport.beginSwitch() != nil)
+        do {
+            let fresh = try await SourcePreparation().prepare(next, at: 0)
+            transport.finishSwitch(with: fresh, playNewEpisode: true)
+            precondition(!transport.consumePlaybackEnd(item, seeking: false))
+            await requireMovement(transport, near: 0)
+            transport.close()
+            print("Autoplay natural end passed: \(first.pathExtension) to \(next.pathExtension)")
+        } catch { fatalError("Autoplay failed: \(error)") }
     }
 
     @MainActor static func switchStreams(local: URL, stream: URL) async {

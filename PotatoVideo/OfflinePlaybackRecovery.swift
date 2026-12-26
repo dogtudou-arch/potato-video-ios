@@ -58,6 +58,14 @@ struct OfflinePlaybackRecovery {
         player?.pause()
     }
 
+    // AVPlayer.rate is already zero at the natural end. Our playback intent
+    // distinguishes that event from seeking while paused. Consume it once.
+    func consumePlaybackEnd(_ item: AVPlayerItem, seeking: Bool) -> Bool {
+        guard item === player?.currentItem, playing, !seeking, pendingTarget == nil, !failed else { return false }
+        pause()
+        return true
+    }
+
     func beginInterruption() { interrupted = true }
 
     func endInterruption(shouldResume: Bool) {
