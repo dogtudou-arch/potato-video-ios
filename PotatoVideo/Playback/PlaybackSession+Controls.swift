@@ -1,0 +1,77 @@
+import AVFoundation
+import Combine
+
+extension PlaybackSession {
+    func scheduleHide() {
+        presentation.scheduleHide(playing: playing && !seeking)
+    }
+
+    func presentSources() {
+        pendingAutoplay = nil
+        presentation.present(.sources)
+    }
+
+    func setScrubbing(_ editing: Bool) {
+        seeking = editing
+        if editing {
+            presentation.keepVisible()
+            transport.nextBuffer.reset()
+        } else {
+            seek(to: currentTime)
+            scheduleHide()
+        }
+    }
+
+    func seekBy(_ seconds: Double) {
+        guard let player else { return }
+        let limit = duration > 0 ? duration : Double.greatestFiniteMagnitude
+        let target = min(limit, max(0, (pendingTarget ?? player.currentTime().seconds) + seconds))
+        guard target.isFinite else { return }
+        presentation.flash(seconds > 0 ? "+15s" : "−15s")
+        seek(to: target)
+    }
+
+    func seek(to target: Double) {
+        pendingAutoplay = nil
+        guard target.isFinite else { return }
+        if localURL != nil && (showLocalHelp || transport.failed) {
+            retryLocal(at: target)
+            return
+        }
+        recovery.suspend()
+        resetStreamState()
+        currentTime = target
+        transport.seek(to: target)
+    }
+
+    func togglePlayback() {
+        guard player != nil, !transport.switching, !seeking,
+              !presentation.pickingSource, presentation.panel == nil, !transport.interrupted else { return }
+        pendingAutoplay = nil
+        if localURL == nil && (showStreamHelp || transport.failed) {
+            retryStream(manual: true)
+        } else if showLocalHelp || (localURL != nil && transport.failed) {
+            retryLocal(at: currentTime)
+        } else if playing {
+            streamRecovery.suspend()
+            transport.pause()
+            showSpinner = false
+            presentation.keepVisible()
+            return
+        } else {
+            recovery.suspend()
+            if duration > 0 && currentTime >= duration - 0.15 { seek(to: 0) }
+            transport.play()
+        }
+        scheduleHide()
+    }
+
+    func time(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "00:00" }
+        let value = Int(seconds)
+        if value >= 3600 {
+            return String(format: "%02d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+        }
+        return String(format: "%02d:%02d", value / 60, value % 60)
+    }
+}

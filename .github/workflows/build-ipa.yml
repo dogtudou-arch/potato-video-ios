@@ -11,12 +11,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Test local playback and segmented seeking with AVPlayer
-        run: |
-          set -euo pipefail
-          bash Tests/run-video-groups.sh
-          swiftc PotatoVideo/OfflinePlaybackRecovery.swift Tests/OfflinePlaybackRecoveryTests.swift -o "$RUNNER_TEMP/check-playback"
-          python3 Tests/serve_fixture.py "$RUNNER_TEMP/check-playback"
+      - name: Test domain models, local storage and screen state
+        run: bash Tests/run-video-groups.sh
+
+      - name: Test playback session, HLS and AVPlayer recovery
+        run: bash Tests/run-playback.sh
 
       - name: Build iPhone app without a distribution signature
         run: |

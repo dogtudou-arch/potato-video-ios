@@ -1,0 +1,70 @@
+import AVFoundation
+import Foundation
+
+@main struct PlaybackSessionTests {
+    @MainActor static func main() async {
+        let url = URL(fileURLWithPath: CommandLine.arguments[1])
+        let video = Video(source: Source.all[0], vodID: "demo", title: "测试", year: "",
+                          remarks: "", version: "")
+        let first = Episode(name: "第1集", url: url)
+        let second = Episode(name: "第2集", url: url)
+        var allowed = true
+        var missing = false
+        var playlistRequests = 0
+        var opened = 0
+        let services = PlaybackServices(
+            isActive: { true }, previouslyEnabled: { false }, canUse: { _ in allowed },
+            openAudio: { opened += 1 }, episodes: { _ in
+                playlistRequests += 1
+                return [first, second]
+            }, localEpisodes: { _ in [first, second] },
+            file: { _, _ in nil }, fileUnavailable: { missing = true },
+            offset: { _, _ in 0 }, save: { _, _, _, _ in }, recordQuality: { _, _ in })
+        @MainActor func make() -> PlaybackSession {
+            PlaybackSession(video: video, queue: EpisodeQueue(first, in: [], localOnly: true),
+                            alternatives: [], services: services)
+        }
+
+        let invalid = make()
+        await invalid.start()
+        precondition(missing && invalid.shouldDismiss && opened == 0)
+
+        allowed = false
+        let disabled = make()
+        await disabled.start(download: url)
+        precondition(disabled.shouldDismiss && disabled.player == nil && opened == 0)
+
+        allowed = true
+        let session = make()
+        await session.start(download: url)
+        precondition(session.localURL == url && session.queue.autoplayNext == second)
+        precondition(session.playing && opened == 1)
+        let original = session.player
+        let ui = session.presentation
+        ui.toggle(playing: true)
+        precondition(!ui.controlsVisible && session.playing)
+        session.togglePlayback()
+        precondition(!session.playing && ui.controlsVisible)
+        session.togglePlayback()
+        precondition(session.playing && session.player === original)
+        ui.present(.episodes(.favorite))
+        let earlier = ui.overlayID
+        session.togglePlayback()
+        precondition(session.playing && ui.panel == .favorite)
+        ui.close()
+        ui.present(.episodes(.download))
+        precondition(ui.overlayID != earlier && ui.panel == .download && !ui.pickingSource)
+        ui.close()
+
+        // A missing offline neighbour must roll back without a playlist request.
+        session.selectEpisode(second)
+        await session.switchTask?.value
+        precondition(session.sourceError != nil && session.player === original)
+        precondition(session.episode == first && playlistRequests == 0 && session.playing)
+        session.setActive(false)
+        session.stop()
+        session.tick()
+        precondition(session.player == nil && !session.playing && ui.overlay == nil)
+        print("Session lifecycle, controls, panel ownership, device status and offline rollback passed")
+    }
+}
