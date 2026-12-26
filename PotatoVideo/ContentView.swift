@@ -741,6 +741,7 @@ struct DetailView: View {
             }
             isLoading = false
         }
+    }
 }
 
 private struct CollectionPage<Items: View>: View {
