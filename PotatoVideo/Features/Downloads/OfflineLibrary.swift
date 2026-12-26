@@ -10,9 +10,15 @@ final class OfflineLibrary: NSObject, ObservableObject {
     @Published private(set) var items = [SavedEpisode]()
     @Published var fileError: String?
     private var tasks = [String: URLSessionTask]()
-    private lazy var hls = AVAssetDownloadURLSession(configuration: .background(withIdentifier: "potato.hls.v1"),
+    private static func configuration(_ id: String) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.background(withIdentifier: id)
+        configuration.isDiscretionary = false
+        return configuration
+    }
+
+    private lazy var hls = AVAssetDownloadURLSession(configuration: OfflineLibrary.configuration("potato.hls.v1"),
         assetDownloadDelegate: self, delegateQueue: .main)
-    private lazy var direct = URLSession(configuration: .background(withIdentifier: "potato.media.v1"),
+    private lazy var direct = URLSession(configuration: OfflineLibrary.configuration("potato.media.v1"),
         delegate: self, delegateQueue: .main)
 
     private override init() {
@@ -34,10 +40,18 @@ final class OfflineLibrary: NSObject, ObservableObject {
                             task.cancel()
                             continue
                         }
+                        guard task.state == .running || task.state == .suspended,
+                              let i = self.items.firstIndex(where: { $0.id == id }),
+                              self.items[i].error == nil, self.items[i].path == nil,
+                              self.items[i].verifyOnly != true else { continue }
                         self.tasks[id] = task
+                        if self.items[i].lastActivity == nil { self.items[i].lastActivity = Date() }
+                        if task.state == .suspended { task.resume() }
                     }
-                    for id in pending where self.tasks[id] == nil {
-                        if !self.reconcile(id) { self.fail(id, "下载中断") }
+                    let lost = pending.filter { self.tasks[$0] == nil }
+                    let packages = !lost.isEmpty && session === self.hls ? self.media.completedPackages() : [:]
+                    for id in lost {
+                        if !self.reconcile(id, using: packages) { self.fail(id, "下载中断") }
                     }
                 }
             }
@@ -48,10 +62,6 @@ final class OfflineLibrary: NSObject, ObservableObject {
 
     func states(for video: Video) -> [String: DownloadEpisodeState] {
         storage.states(for: video, in: items)
-    }
-
-    func state(for video: Video, episode: Episode) -> DownloadEpisodeState? {
-        storage.states(for: video, in: items, only: episode)[VideoGroup.bookmarkKey(episode)]
     }
 
     // Switching sources should still play the chosen provider. Only download
@@ -66,33 +76,75 @@ final class OfflineLibrary: NSObject, ObservableObject {
 
     @MainActor @discardableResult
     func enqueue(_ video: Video, _ ep: Episode) async -> Bool {
-        guard UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return false }
-        // Recheck after the async permission check. A second tap, another
-        // picker or an earlier retry might already have queued this episode.
-        if let existing = state(for: video, episode: ep) {
-            let old = existing.row
-            switch existing.kind {
-            case .saved, .queued: return false
-            case .verify:
-                if !reconcile(old.id) {
-                    fileError = "还没有识别到完整的本机文件，未重新下载。请稍后再检查。"
-                }
-                return false
-            case .retry:
-                if reconcile(old.id) { return false }
-                if old.video.id == video.id {
-                    remove(old)
-                    guard !items.contains(where: { $0.id == old.id }) else { return false }
+        let result = await enqueue(video, episodes: [ep])
+        return result.added > 0
+    }
+
+    // One permission check and one local package scan for the whole selection.
+    // Read current rows only after suspension so overlapping taps cannot queue duplicates.
+    @MainActor func enqueue(_ video: Video, episodes: [Episode]) async -> (added: Int, failed: Int) {
+        guard !episodes.isEmpty, UsageWindow.isActive(), await DeviceManagement.shared.canUse() else {
+            return (0, episodes.count)
+        }
+        let packages = await packageIndex(for: episodes)
+        let existing = states(for: video)
+        var seen = Set<String>()
+        var pending = [URLSessionTask]()
+        var added = 0
+        var failed = 0
+        for ep in episodes {
+            let key = VideoGroup.bookmarkKey(ep)
+            guard seen.insert(key).inserted else { continue }
+            if let state = existing[key] {
+                let old = state.row
+                switch state.kind {
+                case .saved, .queued: continue
+                case .verify:
+                    if !reconcile(old.id, using: packages) {
+                        fileError = "还没有识别到完整的本机文件，未重新下载。请稍后再检查。"
+                        failed += 1
+                    }
+                    continue
+                case .retry:
+                    if reconcile(old.id, using: packages) { continue }
+                    if old.video.id == video.id {
+                        remove(old)
+                        guard !items.contains(where: { $0.id == old.id }) else {
+                            failed += 1
+                            continue
+                        }
+                    }
                 }
             }
+            let row = SavedEpisode(video: video, episode: ep, lastActivity: Date())
+            items.insert(row, at: 0)
+            if ep.isPlaylist && reconcile(row.id, using: packages) { continue }
+            guard let task = prepareTask(for: row) else {
+                fail(row.id, "片源不支持下载")
+                failed += 1
+                continue
+            }
+            pending.append(task)
+            added += 1
+            if added == 1 || pending.count >= 6 { startPending(&pending) }
         }
-        let row = SavedEpisode(video: video, episode: ep)
-        items.insert(row, at: 0)
-        if ep.isPlaylist && reconcile(row.id) { return false }
-        guard let task = prepareTask(for: row) else { fail(row.id, "片源不支持下载"); return false }
+        startPending(&pending)
+        return (added, failed)
+    }
+
+    private func packageIndex(for episodes: [Episode]) async -> [String: [String]] {
+        guard episodes.contains(where: { $0.isPlaylist }) else { return [:] }
+        let media = storage.media
+        return await Task.detached(priority: .userInitiated) { media.completedPackages() }.value
+    }
+
+    // Start the first transfer immediately. Persist each batch before letting
+    // the background session run it so relaunch always has the matching IDs.
+    private func startPending(_ pending: inout [URLSessionTask]) {
+        guard !pending.isEmpty else { return }
         persist()
-        task.resume()
-        return true
+        for task in pending { task.resume() }
+        pending.removeAll(keepingCapacity: true)
     }
 
     private func prepareTask(for row: SavedEpisode) -> URLSessionTask? {
@@ -106,6 +158,7 @@ final class OfflineLibrary: NSObject, ObservableObject {
         }
         guard let task else { return nil }
         task.taskDescription = row.id
+        if tasks.count < 2 { task.priority = URLSessionTask.highPriority }
         tasks[row.id] = task
         return task
     }
@@ -118,15 +171,27 @@ final class OfflineLibrary: NSObject, ObservableObject {
         guard !ids.isEmpty, UsageWindow.isActive(), await DeviceManagement.shared.canUse() else { return false }
         // Authorization can suspend. Re-read the selected rows and scan the
         // system HLS library only once, even for a full season of retries.
+        let selected = retryCandidates(ids: ids)
+        var updates = [String: [Episode]]()
+        for item in selected where item.needsNewAddress && updates[item.video.id] == nil {
+            updates[item.video.id] = (try? await VideoAPI.episodes(for: item.video)) ?? []
+        }
+        let packages = await packageIndex(for: selected.map(\.episode) + updates.values.flatMap { $0 })
         let candidates = retryCandidates(ids: ids)
-        let packages = candidates.contains { $0.episode.isPlaylist } ? media.completedPackages() : [:]
         var prepared = [URLSessionTask]()
+        var started = false
         for old in candidates {
             guard let i = items.firstIndex(where: { $0.id == old.id }),
                   !reconcile(old.id, using: packages) else { continue }
             // Keep the position, but give callbacks from the old task no
             // way to overwrite the new transfer's progress or completion.
-            let row = SavedEpisode(video: old.video, episode: old.episode)
+            let ep = old.refreshedEpisode(in: updates[old.video.id] ?? [])
+            let row = SavedEpisode(video: old.video, episode: ep, lastActivity: Date())
+            if ep.url != old.episode.url, packages[ep.url.absoluteString] != nil {
+                items[i] = row
+                if reconcile(row.id, using: packages) { continue }
+                items[i] = old
+            }
             guard let task = prepareTask(for: row) else {
                 items[i].error = "片源不支持下载"
                 continue
@@ -141,10 +206,48 @@ final class OfflineLibrary: NSObject, ObservableObject {
             }
             items[i] = row
             prepared.append(task)
+            if !started || prepared.count >= 6 {
+                startPending(&prepared)
+                started = true
+            }
         }
-        persist()
-        for task in prepared { task.resume() }
+        if prepared.isEmpty { persist() } else { startPending(&prepared) }
         return true
+    }
+
+    // The system may still be retrying a task. Recheck the original ID and
+    // its activity after fetching the playlist, before replacing anything.
+    @MainActor func reconnect(_ selected: SavedEpisode) async {
+        guard selected.isStalled(at: Date()), UsageWindow.isActive(),
+              await DeviceManagement.shared.canUse() else { return }
+        let list = (try? await VideoAPI.episodes(for: selected.video)) ?? []
+        let episode = selected.refreshedEpisode(in: list)
+        let packages = await packageIndex(for: [selected.episode, episode])
+        refreshProgress()
+        guard let i = items.firstIndex(where: { $0.id == selected.id }),
+              items[i].isStalled(at: Date()), items[i].lastActivity == selected.lastActivity,
+              let old = tasks[selected.id], old.state == .running || old.state == .suspended,
+              !reconcile(selected.id, using: packages) else { return }
+        let replacement = SavedEpisode(video: selected.video, episode: episode, lastActivity: Date())
+        // A refreshed URL can point to an already finished local package.
+        if let path = packages[episode.url.absoluteString]?.first(where: { media.file($0) != nil }) {
+            var saved = replacement
+            saved.path = path
+            saved.progress = 1
+            items[i] = saved
+            persist()
+            tasks.removeValue(forKey: selected.id)?.cancel()
+            return
+        }
+        guard let task = prepareTask(for: replacement) else {
+            fileError = "暂时无法重新连接，已保留原下载任务。"
+            return
+        }
+        items[i] = replacement
+        persist()
+        tasks.removeValue(forKey: selected.id)?.cancel()
+        task.priority = URLSessionTask.highPriority
+        task.resume()
     }
 
     @discardableResult
@@ -218,10 +321,22 @@ final class OfflineLibrary: NSObject, ObservableObject {
         persist()
     }
 
-    private func update(_ task: URLSessionTask, _ fraction: Double) {
-        guard fraction.isFinite, let i = items.firstIndex(where: { $0.id == task.taskDescription }),
-              fraction - items[i].progress >= 0.01 else { return }
-        items[i].progress = min(fraction, 0.99)
+    private func update(_ task: URLSessionTask, _ fraction: Double?) {
+        guard let i = items.firstIndex(where: { $0.id == task.taskDescription }) else { return }
+        var row = items[i]
+        if row.recordTransfer(fraction, at: Date()) { items[i] = row }
+    }
+
+    // A restored AVAssetDownloadTask can report Progress before the next
+    // time-range delegate event. Identical samples are not new data.
+    func refreshProgress() {
+        for task in tasks.values where task.state == .running {
+            guard let i = items.firstIndex(where: { $0.id == task.taskDescription }) else { continue }
+            let fraction = task.progress.fractionCompleted
+            if fraction.isFinite, fraction > items[i].progress, items[i].progress < 0.99 {
+                update(task, fraction)
+            }
+        }
     }
 }
 
@@ -240,12 +355,16 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
                     totalTimeRangesLoaded ranges: [NSValue], timeRangeExpectedToLoad expected: CMTimeRange) {
         let seconds = ranges.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds }
-        if expected.duration.seconds > 0 { update(assetDownloadTask, seconds / expected.duration.seconds) }
+        let duration = expected.duration.seconds
+        guard seconds > 0 || timeRange.duration.seconds > 0 else { return }
+        let loaded = seconds > 0 ? seconds : timeRange.duration.seconds
+        update(assetDownloadTask, duration.isFinite && duration > 0 ? loaded / duration : nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten total: Int64, totalBytesExpectedToWrite expected: Int64) {
-        if expected > 0 { update(downloadTask, Double(total)/Double(expected)) }
+        guard total > 0 || bytesWritten > 0 else { return }
+        update(downloadTask, expected > 0 ? Double(total) / Double(expected) : nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask task: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -276,7 +395,11 @@ extension OfflineLibrary: AVAssetDownloadDelegate, URLSessionDownloadDelegate {
                 return
             }
         }
-        fail(id, error?.localizedDescription ?? "未收到有效视频文件")
+        if let status = (task.response as? HTTPURLResponse)?.statusCode, status >= 400 {
+            fail(id, "片源请求失败（HTTP \(status)），可重试或换源")
+        } else {
+            fail(id, error?.localizedDescription ?? "未收到有效视频文件")
+        }
     }
 }
 

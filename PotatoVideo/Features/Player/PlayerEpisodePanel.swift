@@ -222,18 +222,7 @@ struct PlayerEpisodePanel: View {
         submitting = true
         Task { @MainActor in
             defer { submitting = false }
-            var added = 0
-            var failed = 0
-            for ep in chosen {
-                if await downloads.enqueue(video, ep) {
-                    added += 1
-                } else if let state = downloads.state(for: video, episode: ep),
-                          state.kind == .saved || state.kind == .queued {
-                    continue
-                } else {
-                    failed += 1
-                }
-            }
+            let (added, failed) = await downloads.enqueue(video, episodes: chosen)
             if failed == 0 {
                 close(added == 0 ? "已下载或已在队列中" : "已加入下载 \(added) 集")
             } else {

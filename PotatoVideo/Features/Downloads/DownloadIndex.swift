@@ -10,11 +10,58 @@ struct SavedEpisode: Identifiable, Codable {
     var verifyOnly: Bool?
     var error: String?
     var progress: Double = 0
-    var status: String {
+    var lastActivity: Date?
+    var receivedData: Bool?
+
+    var status: String { status(at: Date()) }
+
+    func isStalled(at now: Date) -> Bool {
+        guard path == nil, error == nil, verifyOnly != true, let lastActivity else { return false }
+        return now.timeIntervalSince(lastActivity) >= 60
+    }
+
+    func status(at now: Date) -> String {
         if path != nil { return "已下载" }
         if let error { return error }
-        return progress > 0 ? "下载中 \(Int(progress * 100))%" : "等待下载"
+        if verifyOnly == true { return "待核验" }
+        let stalled = isStalled(at: now)
+        if progress > 0 {
+            let percent = progress < 0.01 ? "<1%" : "\(Self.percent(progress))%"
+            return stalled ? "暂未收到新数据 · \(percent)" : "下载中 \(percent)"
+        }
+        if receivedData == true { return stalled ? "暂未收到新数据" : "下载中" }
+        return stalled ? "仍在等待数据" : "等待下载"
     }
+
+    private static func percent(_ value: Double) -> Int {
+        Int((min(value, 0.99) * 100).nextUp)
+    }
+
+    // A positive transfer can arrive before AVFoundation knows the total.
+    // Report it immediately, then throttle updates without losing liveness.
+    mutating func recordTransfer(_ fraction: Double?, at now: Date) -> Bool {
+        guard path == nil, error == nil, verifyOnly != true else { return false }
+        if let fraction, !fraction.isFinite || fraction <= 0 { return false }
+        let next = max(progress, min(fraction ?? 0, 0.99))
+        if receivedData == true, let lastActivity, now.timeIntervalSince(lastActivity) < 5,
+           (progress > 0 || next == 0), Self.percent(next) == Self.percent(progress) { return false }
+        progress = next
+        lastActivity = now
+        receivedData = true
+        return true
+    }
+
+    var needsNewAddress: Bool {
+        guard let error else { return false }
+        return ["401", "403", "404", "410"].contains { error.contains("HTTP " + $0) }
+    }
+
+    func refreshedEpisode(in list: [Episode]) -> Episode {
+        guard let matched = VideoGroup.matchingEpisode(episode, in: list),
+              VideoGroup.bookmarkKey(matched) == VideoGroup.bookmarkKey(episode) else { return episode }
+        return Episode(name: episode.name, url: matched.url)
+    }
+
     var file: URL? { LocalMedia.shared.file(path) }
 }
 

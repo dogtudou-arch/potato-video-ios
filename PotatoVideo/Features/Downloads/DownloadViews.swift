@@ -34,8 +34,13 @@ struct DownloadList: View {
     @State private var selected = Set<String>()
     @State private var pendingRemoval: Set<String>?
     @State private var retrying = false
+    @State private var stalled: SavedEpisode?
+    @State private var reconnecting = Set<String>()
+    @State private var now = Date()
 
     var body: some View {
+        let ids = downloads.items.map(\.id)
+        let allSelected = !ids.isEmpty && selected.isSuperset(of: ids)
         let retryIDs = Set(downloads.retryCandidates(ids: selected).map(\.id))
         List {
             if downloads.items.isEmpty {
@@ -57,7 +62,13 @@ struct DownloadList: View {
         .navigationTitle("下载管理").navigationBarTitleDisplayMode(.inline)
         .toolbar(.visible, for: .navigationBar).tint(MailStyle.green)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if selecting {
+                    Button(allSelected ? "取消全选" : "全选") {
+                        selected = allSelected ? [] : Set(ids)
+                    }
+                    .disabled(ids.isEmpty || retrying)
+                }
                 Button(selecting ? "取消" : "选择") {
                     selected.removeAll()
                     selecting.toggle()
@@ -86,11 +97,34 @@ struct DownloadList: View {
                 }
             }
         }
-        .onChange(of: downloads.items.map(\.id)) { ids in
+        .onChange(of: ids) { ids in
             selected.formIntersection(ids)
             if ids.isEmpty { selecting = false }
         }
         .onAppear { downloads.restoreExisting() }
+        .task {
+            while !Task.isCancelled {
+                if downloads.items.contains(where: { $0.error == nil && $0.path == nil }) {
+                    downloads.refreshProgress()
+                    now = Date()
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+        .alert("重新连接这集？", isPresented: Binding(
+            get: { stalled != nil }, set: { if !$0 { stalled = nil } }
+        ), presenting: stalled) { item in
+            Button("重新连接") {
+                reconnecting.insert(item.id)
+                Task { @MainActor in
+                    await downloads.reconnect(item)
+                    reconnecting.remove(item.id)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("将重新获取本集的下载地址，未完成的部分可能要重新下载。如果原任务已恢复，就继续原任务。")
+        }
         .alert("清理重复副本？", isPresented: Binding(get: { cleanup != nil }, set: { if !$0 { cleanup = nil } }), presenting: cleanup) { item in
             Button("仅清理重复副本", role: .destructive) { downloads.removeCopies(item) }
             Button("取消", role: .cancel) { }
@@ -139,8 +173,14 @@ struct DownloadList: View {
     private func summary(_ item: SavedEpisode) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(item.video.title).font(.headline)
-            Text(item.episode.name + " · " + item.status).font(.subheadline).foregroundStyle(.secondary)
-            if item.error == nil && item.path == nil { ProgressView(value: item.progress) }
+            Text(item.episode.name + " · " + item.status(at: now)).font(.subheadline).foregroundStyle(.secondary)
+            if item.error == nil && item.path == nil {
+                if item.progress == 0 && item.receivedData == true {
+                    ProgressView().controlSize(.small)
+                } else {
+                    ProgressView(value: item.progress)
+                }
+            }
         }
     }
 
@@ -148,8 +188,19 @@ struct DownloadList: View {
         HStack {
             if item.file != nil {
                 Button("播放") { playing = item }
+            } else if item.isStalled(at: now) {
+                Button(reconnecting.contains(item.id) ? "正在连接…" : "重新连接") { stalled = item }
+                    .disabled(reconnecting.contains(item.id))
             } else if item.error != nil || item.path != nil {
-                Button(item.verifyOnly == true ? "检查本机" : "重试") { Task { await downloads.enqueue(item.video, item.episode) } }
+                Button(item.verifyOnly == true ? "检查本机" : "重试") {
+                    Task {
+                        if item.needsNewAddress {
+                            _ = await downloads.retry(ids: [item.id])
+                        } else {
+                            await downloads.enqueue(item.video, item.episode)
+                        }
+                    }
+                }
             }
             Spacer()
             Button(item.error == nil && item.path == nil ? "取消下载" : "删除", role: .destructive) {

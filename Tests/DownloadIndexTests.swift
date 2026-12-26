@@ -49,6 +49,7 @@ struct DownloadIndexTests {
         defaults.set(try JSONEncoder().encode([legacy]), forKey: "local-downloads-v1")
         var rows = index.load()
         precondition(rows.count == 1 && rows[0].path == complete && rows[0].status == "已下载")
+        precondition(rows[0].receivedData == nil && rows[0].lastActivity == nil)
         rows[0].verifyOnly = true
         rows[0].copies = [complete]
         var other = SavedEpisode(video: video, episode: episode)
@@ -66,6 +67,7 @@ struct DownloadIndexTests {
         print("Download index passed: local paths, completed HLS, legacy data, shared files and missing files")
 
         let ready = try package("episode-1", complete: "YES")
+        checkProgress(index, video: video)
         checkStates(index, video: video, episode: episode, path: ready)
 
         // Noncontiguous selection: one HLS download, one partial transfer
@@ -123,6 +125,55 @@ struct DownloadIndexTests {
     private static func row(_ video: Video, _ label: String) -> SavedEpisode {
         let url = URL(string: "https://example.invalid/\(UUID().uuidString).m3u8")!
         return SavedEpisode(video: video, episode: Episode(name: label, url: url))
+    }
+
+    private static func checkProgress(_ index: DownloadIndex, video: Video) {
+        let start = Date(timeIntervalSinceReferenceDate: 1000)
+        func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        var download = row(video, "第1集")
+        precondition(!download.isStalled(at: at(100)))
+        download.lastActivity = start
+        precondition(download.status(at: at(59)) == "等待下载")
+        precondition(download.isStalled(at: at(60)) && download.error == nil)
+        precondition(download.recordTransfer(0.001, at: at(61)))
+        precondition(download.status(at: at(61)) == "下载中 <1%")
+        precondition(!download.recordTransfer(0.002, at: at(62)))
+        precondition(download.recordTransfer(0.01, at: at(63)))
+        precondition(download.status(at: at(63)) == "下载中 1%")
+        precondition(download.recordTransfer(0.009, at: at(68)) && download.progress == 0.01)
+        precondition(download.isStalled(at: at(128)) && download.error == nil)
+        precondition(index.retryCandidates(ids: [download.id], from: [download]).isEmpty)
+        precondition(download.recordTransfer(1.1, at: at(129)))
+        precondition(download.status(at: at(129)) == "下载中 99%")
+
+        let replacement = row(video, "EP001").episode
+        let unrelated = row(video, "第2集").episode
+        var expired = download
+        expired.error = "片源请求失败（HTTP 404），可重试或换源"
+        precondition(expired.needsNewAddress && !download.needsNewAddress)
+        let refreshed = download.refreshedEpisode(in: [unrelated, replacement])
+        precondition(refreshed.url == replacement.url && refreshed.name == download.episode.name)
+        precondition(download.refreshedEpisode(in: [unrelated]) == download.episode)
+        precondition(download.refreshedEpisode(in: [replacement, replacement]) == download.episode)
+
+        var unknown = row(video, "第2集")
+        precondition(!unknown.recordTransfer(.nan, at: start))
+        precondition(unknown.recordTransfer(nil, at: start) && unknown.progress == 0)
+        precondition(unknown.status(at: start) == "下载中")
+        precondition(!unknown.recordTransfer(nil, at: at(1)))
+        precondition(unknown.recordTransfer(nil, at: at(5)))
+        index.save([unknown])
+        let restored = index.load()[0]
+        precondition(restored.receivedData == true && restored.lastActivity == at(5))
+        precondition(unknown.recordTransfer(0.002, at: at(6)))
+        unknown.verifyOnly = true
+        precondition(!unknown.isStalled(at: at(90)) && !unknown.recordTransfer(nil, at: at(90)))
+        unknown.verifyOnly = nil
+        unknown.error = "下载中断"
+        precondition(!unknown.isStalled(at: at(90)) && unknown.status(at: at(90)) == "下载中断")
+        download.path = "Library/completed.movpkg"
+        precondition(!download.isStalled(at: at(200)) && download.status(at: at(200)) == "已下载")
+        print("Download activity passed: first bytes, unknown length, progress throttling, stall and recovery")
     }
 
     private static func checkStates(_ index: DownloadIndex, video: Video, episode: Episode, path: String) {
