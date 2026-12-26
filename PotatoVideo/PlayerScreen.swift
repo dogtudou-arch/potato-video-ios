@@ -138,7 +138,8 @@ struct PlayerScreen: View {
     @State private var showLocalHelp = false
     @State private var showSpinner = false
     @State private var streamRecovery = StreamRecovery()
-    @State private var bufferedAhead = 0.0
+    @State private var bufferedUntil = 0.0
+    @State private var showSwitchOverlay = false
     @State private var reconnecting = false
     @State private var showStreamHelp = false
     @State private var lastQuality = 0
@@ -180,6 +181,7 @@ struct PlayerScreen: View {
             recovery.suspend()
             streamRecovery.suspend()
             if phase != .active {
+                transport.nextBuffer.reset()
                 pendingAutoplay = nil
                 rememberPosition()
             }
@@ -261,7 +263,7 @@ struct PlayerScreen: View {
                 } else if showSpinner && !seeking && localURL == nil && !transport.switching && !pickingSource {
                     HStack(spacing: 10) {
                         ProgressView().tint(.white)
-                        Text(reconnecting ? "正在重新连接" : (bufferedAhead >= 1 ? "已缓冲 \(bufferedSeconds) 秒" : "正在缓冲"))
+                        Text(reconnecting ? "正在重新连接" : "正在缓冲")
                             .font(.subheadline.monospacedDigit())
                     }
                     .foregroundStyle(.white)
@@ -288,7 +290,7 @@ struct PlayerScreen: View {
                 }
                 if pickingSource {
                     sourceOverlay(in: stage).padding(canvas.controls)
-                } else if transport.switching {
+                } else if transport.switching && showSwitchOverlay {
                     Color.black.opacity(0.4)
                     VStack(spacing: 16) {
                         ProgressView().tint(.white)
@@ -298,6 +300,7 @@ struct PlayerScreen: View {
                     .foregroundStyle(.white)
                 }
             }
+            .allowsHitTesting(!transport.switching || showSwitchOverlay)
             .rotationEffect(.degrees(canvas.angle), anchor: .center)
             .position(canvas.center)
     }
@@ -392,9 +395,19 @@ struct PlayerScreen: View {
         hintTask?.cancel()
         seekHint = nil
         episodeTarget = newEpisode
+        if newEpisode == nil { transport.nextBuffer.reset() }
+        // Prevent a spinner flash during an immediate handoff. A slower
+        // transition still offers feedback and a cancel action.
+        showSwitchOverlay = !automatic
+        let overlayDelay = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if !Task.isCancelled && transport.switching { showSwitchOverlay = true }
+        }
         rememberPosition()
         switchTask = Task { @MainActor in
             defer {
+                overlayDelay.cancel()
+                showSwitchOverlay = false
                 transport.finishSwitch()
                 episodeTarget = nil
                 switchTask = nil
@@ -427,7 +440,13 @@ struct PlayerScreen: View {
                     position = oldTime
                     url = next.url
                 }
-                let candidate = try await SourcePreparation().prepare(url, at: position)
+                let candidate: AVPlayer
+                if let warmed = transport.nextBuffer.take(videoID: choice.id, episodeID: next.id,
+                                                           url: url, position: position) {
+                    candidate = warmed
+                } else {
+                    candidate = try await SourcePreparation().prepare(url, at: position)
+                }
                 try Task.checkCancellation()
                 guard transport.switching, UsageWindow.isActive(),
                       await DeviceManagement.shared.canUse() else {
@@ -471,33 +490,21 @@ struct PlayerScreen: View {
 
     private func bottomCurtain(landscape: Bool) -> some View {
         VStack(spacing: 4) {
-            Slider(value: Binding(
-                get: { duration > 0 ? min(1, max(0, currentTime / duration)) : 0 },
-                set: { value in
-                    currentTime = value * duration
-                }
-            ), in: 0...1, onEditingChanged: { editing in
+            BufferedTimeline(value: Binding(
+                get: { duration > 0 ? currentTime / duration : 0 },
+                set: { currentTime = $0 * duration }
+            ), buffered: duration > 0 && localURL == nil ? bufferedUntil / duration : 0,
+               onEditingChanged: { editing in
                 seeking = editing
                 if editing {
                     hideTask?.cancel()
+                    transport.nextBuffer.reset()
                 } else {
                     seek(to: currentTime)
                     scheduleHide()
                 }
             })
-            .tint(.white)
-            .background {
-                if localURL == nil && duration > 0 && bufferedAhead > 0 && !seeking {
-                    GeometryReader { track in
-                        let fraction = min(1, max(0, (currentTime + bufferedAhead) / duration))
-                        Capsule().fill(.white.opacity(0.42))
-                            .frame(width: track.size.width * fraction, height: 4)
-                            .position(x: track.size.width * fraction / 2, y: track.size.height / 2)
-                    }
-                    .padding(.horizontal, 14)
-                    .allowsHitTesting(false)
-                }
-            }
+            .disabled(duration <= 0 || transport.switching)
 
             HStack(spacing: 0) {
                 if queue.previous != nil || queue.next != nil {
@@ -533,17 +540,6 @@ struct PlayerScreen: View {
                     .font(.system(size: 13, design: .monospaced))
                     .lineLimit(1).minimumScaleFactor(0.7)
                     .padding(.leading, 6)
-                if landscape && localURL == nil && !seeking && bufferedSeconds > 0 {
-                    ViewThatFits(in: .horizontal) {
-                        Text("已缓冲 \(bufferedSeconds) 秒")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.white.opacity(0.74))
-                            .padding(.leading, 14)
-                            .fixedSize()
-                        Color.clear.frame(width: 0, height: 0)
-                    }
-                    .layoutPriority(-1)
-                }
                 Spacer(minLength: 0)
                 Button {
                     toggleOrientation(landscape: landscape)
@@ -651,10 +647,6 @@ struct PlayerScreen: View {
         transport.seek(to: target)
     }
 
-    private var bufferedSeconds: Int {
-        Int(min(86_400, max(0, bufferedAhead)))
-    }
-
     private var streamHelp: some View {
         VStack(spacing: 12) {
             Text("播放暂时中断，进度已保留").font(.subheadline)
@@ -677,7 +669,7 @@ struct PlayerScreen: View {
         streamRecovery = StreamRecovery()
         showStreamHelp = false
         reconnecting = false
-        bufferedAhead = 0
+        bufferedUntil = 0
     }
 
     private func retryStream(manual: Bool) {
@@ -689,7 +681,7 @@ struct PlayerScreen: View {
         if didPlay { LocalLibrary.shared.save(video, episode, position, duration) }
         didPlay = false
         currentTime = position
-        bufferedAhead = 0
+        bufferedUntil = 0
         showStreamHelp = false
         reconnecting = true
         showSpinner = true
@@ -701,13 +693,20 @@ struct PlayerScreen: View {
         guard let item = player.currentItem, !queue.localOnly else { return }
         StreamingBuffer.tune(item)
         let position = pendingTarget ?? currentTime
-        if !seeking { bufferedAhead = StreamingBuffer.ahead(item, at: position) }
+        let bufferedAhead = StreamingBuffer.ahead(item, at: position)
+        if !seeking { bufferedUntil = position + bufferedAhead }
         guard playing, !seeking, !pickingSource, scenePhase == .active else {
             streamRecovery.suspend()
             return
         }
         let running = player.timeControlStatus == .playing && pendingTarget == nil && !transport.failed
-        if running { reconnecting = false; showStreamHelp = false }
+        if running {
+            reconnecting = false
+            showStreamHelp = false
+            prepareNextIfNeeded(position: position, ahead: bufferedAhead)
+        } else if player.timeControlStatus == .waitingToPlayAtSpecifiedRate || transport.failed {
+            transport.nextBuffer.reset()
+        }
         let action = streamRecovery.sample(now: ProcessInfo.processInfo.systemUptime, position: position,
             ahead: bufferedAhead, failed: transport.failed, waiting: !running,
             canResume: pendingTarget == nil && item.status == .readyToPlay)
@@ -721,6 +720,22 @@ struct PlayerScreen: View {
             controlsVisible = true
             hideTask?.cancel()
         }
+    }
+
+    private func prepareNextIfNeeded(position: Double, ahead: Double) {
+        let buffer = transport.nextBuffer
+        if buffer.attempted {
+            // Avoid repeatedly starting and cancelling around the start threshold.
+            if !StreamingBuffer.permitsPreload || (ahead < 5 && duration - position > ahead + 1) {
+                buffer.reset()
+            }
+            return
+        }
+        guard StreamingBuffer.canPreload(duration: duration, position: position, ahead: ahead),
+              let next = queue.autoplayNext, !next.url.isFileURL,
+              OfflineLibrary.shared.file(for: video, next) == nil else { return }
+        buffer.warm(videoID: video.id, episodeID: next.id, url: next.url,
+                    position: LocalLibrary.shared.offset(video, next))
     }
 
     private var localHelp: some View {
@@ -927,5 +942,89 @@ struct PlayerScreen: View {
             return String(format: "%02d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
         }
         return String(format: "%02d:%02d", value / 60, value % 60)
+    }
+}
+
+private struct BufferedTimeline: View {
+    @Binding var value: Double
+    let buffered: Double
+    let onEditingChanged: (Bool) -> Void
+
+    @State private var grabOffset: CGFloat?
+    @GestureState private var touching = false
+    private let trackHeight: CGFloat = 5
+    private var diameter: CGFloat { trackHeight * 1.5 }
+    private var radius: CGFloat { diameter / 2 }
+
+    init(value: Binding<Double>, buffered: Double, onEditingChanged: @escaping (Bool) -> Void) {
+        _value = value
+        self.buffered = buffered
+        self.onEditingChanged = onEditingChanged
+    }
+
+    private func fraction(_ number: Double) -> Double {
+        number.isFinite ? min(1, max(0, number)) : 0
+    }
+
+    var body: some View {
+        GeometryReader { bounds in
+            let length = max(1, bounds.size.width - 2 * radius)
+            let played = length * CGFloat(fraction(value))
+            let loaded = length * CGFloat(fraction(buffered))
+            ZStack(alignment: .leading) {
+                ZStack(alignment: .leading) {
+                    Color(white: 0.29)
+                    Color(white: 0.62).frame(width: loaded)
+                    Color.white.frame(width: played)
+                }
+                .frame(width: length, height: trackHeight)
+                .clipShape(Capsule())
+                .padding(.horizontal, radius)
+                Circle().fill(.white)
+                    .frame(width: diameter, height: diameter)
+                    .shadow(color: .black.opacity(0.25), radius: 2, y: 1)
+                    .offset(x: played)
+            }
+            .frame(width: bounds.size.width, height: bounds.size.height)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .updating($touching) { _, active, _ in active = true }
+                .onChanged { drag in
+                    if grabOffset == nil {
+                        let delta = drag.startLocation.x - (radius + played)
+                        grabOffset = abs(delta) <= 10 ? delta : 0
+                        onEditingChanged(true)
+                    }
+                    value = fraction(Double((drag.location.x - radius - (grabOffset ?? 0)) / length))
+                }
+                .onEnded { _ in finishEditing() })
+        }
+        .frame(height: 44)
+        // A cancelled gesture can reset GestureState without invoking onEnded.
+        .onChange(of: touching) { active in
+            if !active { finishEditing() }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue(Text(fraction(value), format: .percent.precision(.fractionLength(0))))
+        .accessibilityAdjustableAction { direction in
+            guard grabOffset == nil else { return }
+            let target: Double
+            switch direction {
+            case .increment: target = fraction(value + 0.05)
+            case .decrement: target = fraction(value - 0.05)
+            @unknown default: return
+            }
+            guard target != value else { return }
+            onEditingChanged(true)
+            value = target
+            onEditingChanged(false)
+        }
+    }
+
+    private func finishEditing() {
+        guard grabOffset != nil else { return }
+        grabOffset = nil
+        onEditingChanged(false)
     }
 }

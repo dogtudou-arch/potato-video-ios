@@ -35,6 +35,29 @@ enum StreamingBuffer {
         constrained ? 15 : (expensive ? 30 : 90)
     }
 
+    // Give the current stream priority. On metered paths only prepare
+    // the next item when almost the entire tail is already playable.
+    static func shouldPreload(duration: Double, position: Double, ahead: Double,
+                              expensive: Bool, constrained: Bool) -> Bool {
+        guard !constrained, duration.isFinite, duration > 0, position.isFinite,
+              position > 0, ahead.isFinite, ahead > 0 else { return false }
+        let remaining = duration - position
+        let window = min(duration * 0.25, expensive ? 18 : 60)
+        return remaining > 0 && remaining <= window && ahead + 0.5 >= min(remaining, 24)
+    }
+
+    static var permitsPreload: Bool {
+        let path = network.currentPath
+        return path.status == .satisfied && !path.isConstrained
+    }
+
+    static func canPreload(duration: Double, position: Double, ahead: Double) -> Bool {
+        let path = network.currentPath
+        return path.status == .satisfied &&
+            shouldPreload(duration: duration, position: position, ahead: ahead,
+                          expensive: path.isExpensive, constrained: path.isConstrained)
+    }
+
     static func tune(_ item: AVPlayerItem) {
         let path = network.currentPath
         let seconds = target(expensive: path.isExpensive || path.status != .satisfied,
@@ -133,6 +156,7 @@ struct StreamRecovery {
     @Published private(set) var pendingTarget: Double?
     @Published private(set) var wantsPlayback = false
     @Published private(set) var interrupted = false
+    let nextBuffer = NextEpisodeBuffer()
     private var seekTask: Task<Void, Never>?
 
     @Published private(set) var switching = false
@@ -164,6 +188,7 @@ struct StreamRecovery {
     }
 
     func pause() {
+        nextBuffer.reset()
         wantsPlayback = false
         player?.pause()
     }
@@ -172,11 +197,16 @@ struct StreamRecovery {
     // distinguishes that event from seeking while paused. Consume it once.
     func consumePlaybackEnd(_ item: AVPlayerItem, seeking: Bool) -> Bool {
         guard item === player?.currentItem, playing, !seeking, pendingTarget == nil, !failed else { return false }
-        pause()
+        // Keep the prepared item for the imminent handoff.
+        wantsPlayback = false
+        player?.pause()
         return true
     }
 
-    func beginInterruption() { interrupted = true }
+    func beginInterruption() {
+        nextBuffer.reset()
+        interrupted = true
+    }
 
     func endInterruption(shouldResume: Bool) {
         guard interrupted else { return }
@@ -187,6 +217,7 @@ struct StreamRecovery {
 
     func seek(to target: Double, coalesce: Bool = true) {
         guard let player, let item = player.currentItem, target.isFinite else { return }
+        nextBuffer.reset()
         cancelSeek()
         pendingTarget = max(0, target)
         let destination = CMTime(seconds: max(0, target), preferredTimescale: 600)
@@ -272,10 +303,11 @@ final class SourcePreparation {
         }
     }
 
-    func prepare(_ url: URL, at position: Double) async throws -> AVPlayer {
+    func prepare(_ url: URL, at position: Double, preloading: Bool = false) async throws -> AVPlayer {
         try Task.checkCancellation()
         guard position.isFinite && position >= 0 else { throw Failure.cannotSeek }
         let item = StreamingBuffer.makeItem(url)
+        if preloading && !url.isFileURL { item.preferredForwardBufferDuration = 12 }
         // This candidate is deliberately detached from the visible layer.
         // Supply a temporary video output so video-only streams can preroll.
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
@@ -298,7 +330,9 @@ final class SourcePreparation {
             }
             try await Task.sleep(nanoseconds: 80_000_000)
         }
-        while item.status != .readyToPlay { try await waitForItem() }
+        while item.status != .readyToPlay || (preloading && next.status != .readyToPlay) {
+            try await waitForItem()
+        }
         let length = item.duration.seconds
         guard !length.isFinite || length > position else { throw Failure.tooShort }
         if position > 0 {
@@ -317,5 +351,62 @@ final class SourcePreparation {
         guard item.status == .readyToPlay, next.status != .failed else { throw Failure.unavailable }
         committed = true
         return next
+    }
+}
+
+// Only one detached, paused player. The foreground player keeps its layer,
+// audio and watch history until the exact source/episode/bookmark is adopted.
+@MainActor final class NextEpisodeBuffer {
+    private struct Key: Equatable {
+        let videoID: String
+        let episodeID: String
+        let url: URL
+        let position: Double
+    }
+
+    private var key: Key?
+    private var preparation: Task<Void, Never>?
+    private(set) var player: AVPlayer?
+    var attempted: Bool { key != nil }
+
+    func warm(videoID: String, episodeID: String, url: URL, position: Double) {
+        let target = Key(videoID: videoID, episodeID: episodeID, url: url, position: position)
+        guard key != target else { return }
+        reset()
+        guard !url.isFileURL else { return }
+        key = target
+        preparation = Task { @MainActor [weak self] in
+            // Remember a failed attempt until reset instead of retrying on every tick.
+            guard let candidate = try? await SourcePreparation().prepare(url, at: position, preloading: true)
+            else { return }
+            guard !Task.isCancelled, let self, self.key == target else {
+                candidate.replaceCurrentItem(with: nil)
+                return
+            }
+            candidate.isMuted = true
+            self.player = candidate
+            candidate.preroll(atRate: 1) { _ in }
+        }
+    }
+
+    func take(videoID: String, episodeID: String, url: URL, position: Double) -> AVPlayer? {
+        defer { reset() }
+        guard key == Key(videoID: videoID, episodeID: episodeID, url: url, position: position),
+              let candidate = player, candidate.status == .readyToPlay,
+              let item = candidate.currentItem, item.status == .readyToPlay,
+              abs(candidate.currentTime().seconds - position) <= 1 else { return nil }
+        player = nil
+        candidate.cancelPendingPrerolls()
+        StreamingBuffer.tune(item)
+        return candidate
+    }
+
+    func reset() {
+        preparation?.cancel()
+        preparation = nil
+        key = nil
+        player?.cancelPendingPrerolls()
+        player?.replaceCurrentItem(with: nil)
+        player = nil
     }
 }

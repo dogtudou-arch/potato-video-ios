@@ -41,6 +41,18 @@ struct OfflinePlaybackRecoveryTests {
         precondition(StreamingBuffer.target(expensive: false, constrained: false) == 90)
         precondition(StreamingBuffer.target(expensive: true, constrained: false) == 30)
         precondition(StreamingBuffer.target(expensive: false, constrained: true) == 15)
+        precondition(StreamingBuffer.shouldPreload(duration: 1800, position: 1790, ahead: 10,
+                                                  expensive: false, constrained: false))
+        precondition(!StreamingBuffer.shouldPreload(duration: 1800, position: 600, ahead: 90,
+                                                   expensive: false, constrained: false))
+        precondition(!StreamingBuffer.shouldPreload(duration: 1800, position: 1790, ahead: 0.5,
+                                                   expensive: false, constrained: false))
+        precondition(!StreamingBuffer.shouldPreload(duration: 1800, position: 1790, ahead: 10,
+                                                   expensive: false, constrained: true))
+        precondition(!StreamingBuffer.shouldPreload(duration: 1800, position: 1760, ahead: 40,
+                                                   expensive: true, constrained: false))
+        precondition(!StreamingBuffer.shouldPreload(duration: 1800, position: 1800, ahead: 10,
+                                                   expensive: false, constrained: false))
         var recovery = StreamRecovery()
         func sample(_ now: Double, _ ahead: Double = 0, failed: Bool = false,
                     position: Double = 79.25, canResume: Bool = true) -> StreamRecovery.Action {
@@ -144,6 +156,21 @@ struct OfflinePlaybackRecoveryTests {
         } catch { fatalError("Autoplay failed: \(error)") }
     }
 
+    @MainActor static func requireWarmPlayer(_ buffer: NextEpisodeBuffer) async -> AVPlayer {
+        for _ in 0..<120 {
+            if let player = buffer.player, player.status == .readyToPlay, let item = player.currentItem {
+                precondition(player.isMuted && player.rate == 0 && item.status == .readyToPlay)
+                // A headless renderer can report an empty range even after preroll.
+                // The frame check after handoff is the test for usable media.
+                let ahead = StreamingBuffer.ahead(item, at: player.currentTime().seconds)
+                print("Next episode preroll ready: \(ahead)s buffered before handoff")
+                return player
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        fatalError("The loopback HLS episode did not finish preroll")
+    }
+
     @MainActor static func switchStreams(local: URL, stream: URL) async {
         let transport = PlaybackTransport()
         transport.open(local, at: 7)
@@ -186,20 +213,48 @@ struct OfflinePlaybackRecoveryTests {
             } catch SourcePreparation.Failure.unavailable {}
             transport.finishSwitch()
             precondition(transport.player === back)
-            await requireMovement(transport, near: rollbackAt)
 
-            // An episode button is an explicit play request even at the
-            // previous episode's end. It must not inherit the outgoing time.
-            transport.pause()
-            _ = transport.beginSwitch()
-            let fresh = try await SourcePreparation().prepare(stream, at: 0)
+            let buffer = transport.nextBuffer
+            buffer.warm(videoID: "show", episodeID: "cancelled", url: stream, position: 0)
+            buffer.reset()
+            precondition(buffer.player == nil)
+            buffer.warm(videoID: "show", episodeID: "02", url: stream, position: 2)
+            await requireMovement(transport, near: rollbackAt)
+            let stale = await requireWarmPlayer(buffer)
+            precondition(stale !== back && transport.player === back && transport.playing)
+            precondition(buffer.take(videoID: "show", episodeID: "03", url: stream, position: 2) == nil)
+            precondition(buffer.player == nil && stale.currentItem == nil)
+
+            let activeTime = back.currentTime().seconds
+            buffer.warm(videoID: "show", episodeID: "02", url: stream, position: 0)
+            await requireMovement(transport, near: activeTime)
+            let ready = await requireWarmPlayer(buffer)
+            precondition(ready !== stale && transport.player === back && back.currentTime().seconds > activeTime)
+
+            // A natural end preserves the candidate, unlike an explicit user pause.
+            precondition(transport.consumePlaybackEnd(back.currentItem!, seeking: false))
+            precondition(!transport.playing && buffer.player === ready)
+            precondition(transport.beginSwitch() != nil)
+            guard let fresh = buffer.take(videoID: "show", episodeID: "02", url: stream, position: 0) else {
+                fatalError("The requested next episode was not retained")
+            }
+            precondition(fresh === ready && buffer.player == nil)
+            precondition(fresh.currentItem!.preferredForwardBufferDuration >= 15)
             transport.finishSwitch(with: fresh, playNewEpisode: true)
-            precondition(transport.playing && transport.player === fresh)
+            precondition(transport.playing && transport.player === ready && back.currentItem == nil)
+            precondition(!fresh.isMuted && abs(fresh.volume - 0.45) < 0.01)
+            buffer.reset()
             await requireMovement(transport, near: 0)
+            print("Next episode preloading, mismatch rejection and same-player handoff passed")
             _ = transport.beginSwitch()
             let returning = try await SourcePreparation().prepare(local, at: rollbackAt)
             transport.finishSwitch(with: returning, playNewEpisode: true)
+            buffer.warm(videoID: "show", episodeID: "02", url: stream, position: 0)
             await requireMovement(transport, near: rollbackAt)
+            let discarded = await requireWarmPlayer(buffer)
+            transport.pause()
+            precondition(buffer.player == nil && discarded.currentItem == nil && transport.player === returning)
+            precondition(buffer.take(videoID: "show", episodeID: "02", url: stream, position: 0) == nil)
             print("AVPlayer next and previous episode playback passed")
             transport.close()
             print("AVPlayer source switch / pause / rollback passed")
