@@ -89,7 +89,7 @@ enum EpisodePanelMode {
         showSwitchOverlay = false
     }
 
-    private func clearHint() {
+    func clearHint() {
         hintTask?.cancel()
         hint = nil
     }

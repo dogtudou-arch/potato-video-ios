@@ -76,10 +76,12 @@ import UIKit
                   let type = AVAudioSession.InterruptionType(rawValue: code) else { return }
             switch type {
             case .began:
-                session.beginInterruption()
+                let suspended = event.userInfo?[AVAudioSessionInterruptionWasSuspendedKey] as? Bool == true
+                let reason = event.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+                session.beginInterruption(wasSuspended: suspended || reason == AVAudioSession.InterruptionReason.appWasSuspended.rawValue)
             case .ended:
                 let flags = event.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                session.transport.endInterruption(shouldResume: AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume))
+                session.endInterruption(shouldResume: AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume))
             @unknown default: break
             }
         }
@@ -110,9 +112,9 @@ import UIKit
                     .padding(canvas.controls)
                 }
 
-                if session.showStreamHelp && !session.seeking && !session.transport.switching && !session.presentation.pickingSource {
+                if session.showStreamHelp && session.presentation.hint == nil && !session.seeking && !session.transport.switching && !session.presentation.pickingSource {
                     streamHelp.padding(canvas.controls)
-                } else if session.showLocalHelp && !session.seeking {
+                } else if session.showLocalHelp && session.presentation.hint == nil && !session.seeking {
                     localHelp.padding(canvas.controls)
                 } else if let seekHint = session.presentation.hint {
                     Text(seekHint)

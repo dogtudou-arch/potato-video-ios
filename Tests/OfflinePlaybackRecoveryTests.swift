@@ -74,7 +74,15 @@ struct OfflinePlaybackRecoveryTests {
         precondition(sample(19, 6, canResume: false) == .offerRetry)
         precondition(sample(20, 6) == .resume)
         precondition(sample(21, 6) == .wait && sample(38, 6) == .offerRetry)
-        print("Buffer ranges, network policy and bounded reconnect passed")
+        var frozen = StreamRecovery()
+        func onReturn(_ now: Double, at position: Double = 120) -> StreamRecovery.Action {
+            frozen.sample(now: now, position: position, ahead: 90, failed: false,
+                          waiting: false, canResume: true)
+        }
+        precondition(onReturn(0) == .wait && onReturn(3) == .wait)
+        precondition(onReturn(4) == .resume && onReturn(5) == .wait)
+        precondition(onReturn(10) == .offerRetry && onReturn(11, at: 121) == .wait)
+        print("Buffer ranges, frozen clock, network policy and bounded reconnect passed")
     }
 
     @MainActor static func delayedStream(_ url: URL) async {
@@ -277,6 +285,19 @@ struct OfflinePlaybackRecoveryTests {
         precondition(!transport.playing && initial.rate == 0)
         transport.play()
         await requireMovement(transport, near: 6)
+        // Reproduce a missing end notification after returning to the app,
+        // then exercise the same explicit play request on MP4 and HLS.
+        let before = initial.currentTime().seconds
+        let bufferedItem = initial.currentItem
+        transport.setActive(false)
+        transport.beginInterruption()
+        transport.setActive(true)
+        precondition(transport.interrupted && !transport.playing && initial.rate == 0)
+        transport.play()
+        transport.endInterruption(shouldResume: false)
+        await requireMovement(transport, near: before)
+        precondition(transport.player === initial && initial.currentItem === bufferedItem)
+        print("AVPlayer \(url.pathExtension) resumed frames after interruption without replacing item")
         transport.beginInterruption()
         transport.pause()
         transport.endInterruption(shouldResume: true)

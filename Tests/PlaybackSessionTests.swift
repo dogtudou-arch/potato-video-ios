@@ -12,9 +12,10 @@ import Foundation
         var missing = false
         var playlistRequests = 0
         var opened = 0
+        var audioAvailable = true
         let services = PlaybackServices(
             isActive: { true }, previouslyEnabled: { false }, canUse: { _ in allowed },
-            openAudio: { opened += 1 }, episodes: { _ in
+            openAudio: { opened += 1 }, activateAudio: { audioAvailable }, episodes: { _ in
                 playlistRequests += 1
                 return [first, second]
             }, localEpisodes: { _ in [first, second] },
@@ -84,5 +85,59 @@ import Foundation
         session.tick()
         precondition(session.player == nil && !session.playing && ui.overlay == nil)
         print("Session lifecycle, controls, panel ownership, device status and offline rollback passed")
+
+        // Drive the online controls with a local fixture so the test never contacts a provider.
+        online.localURL = nil
+        online.transport.open(url, at: 0)
+        let player = online.player!
+        let item = player.currentItem!
+        online.duration = 200
+        online.currentTime = 10
+        online.bufferedUntil = 100
+        precondition(online.bufferCaption == "缓冲 90 秒")
+        online.setActive(false)
+        player.pause()
+        online.setActive(true)
+        precondition(online.playing && online.player === player)
+        online.beginInterruption(wasSuspended: true)
+        precondition(online.playing && online.player === player)
+        online.togglePlayback()
+        online.setActive(false)
+        online.setActive(true)
+        online.beginInterruption(wasSuspended: true)
+        precondition(!online.playing && online.player === player)
+        online.togglePlayback()
+        precondition(online.playing)
+
+        // A real interruption may have no matching end. The first tap can fail
+        // while another app owns audio. A later tap must reuse the buffered item.
+        audioAvailable = false
+        online.beginInterruption()
+        player.pause()
+        online.setActive(false)
+        online.setActive(true)
+        online.togglePlayback()
+        precondition(!online.playing && online.player === player)
+        audioAvailable = true
+        online.togglePlayback()
+        precondition(online.playing && online.player === player)
+        online.endInterruption(shouldResume: false)
+        precondition(online.playing && player.currentItem === item && online.bufferCaption == "缓冲 90 秒")
+
+        online.beginInterruption()
+        online.endInterruption(shouldResume: false)
+        online.setActive(false)
+        online.setActive(true)
+        precondition(!online.playing)
+        online.togglePlayback()
+        online.beginInterruption()
+        player.pause()
+        online.setActive(false)
+        online.endInterruption(shouldResume: true)
+        precondition(player.rate == 0)
+        online.setActive(true)
+        precondition(online.playing && online.player === player && player.currentItem === item)
+        online.stop()
+        print("Foreground resume passed: user pause, suspension, missing or late interruption end and buffered retry")
     }
 }

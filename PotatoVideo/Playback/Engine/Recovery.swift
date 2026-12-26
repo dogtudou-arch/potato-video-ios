@@ -60,7 +60,9 @@ struct StreamRecovery {
             failureSince = nil
         }
         let stalled = now - (stalledSince ?? now)
-        if !failed, waiting, canResume, ahead >= 4, stalled >= 3, !triedPlaying {
+        // After foregrounding, the player can still report .playing with
+        // a frozen clock. Give the buffered item one chance to move again.
+        if !failed, canResume, ahead >= 4, stalled >= (waiting ? 3 : 4), !triedPlaying {
             triedPlaying = true
             // A late seek can make the existing buffer playable at the
             // timeout boundary. Give the player time to actually resume.
@@ -69,7 +71,8 @@ struct StreamRecovery {
         }
         // Growing ranges mean the existing request is still working. A
         // terminal AVPlayer error cannot recover by just waiting for data.
-        let dead = failed ? now - (failureSince ?? now) >= 2 : now - (idleSince ?? now) >= 18
+        let timeout: Double = triedPlaying && ahead >= 4 ? 6 : 18
+        let dead = failed ? now - (failureSince ?? now) >= 2 : now - (idleSince ?? now) >= timeout
         guard dead else { return .wait }
         if retriedAt != nil || (!failed && ahead >= 4) { return .offerRetry }
         retriedAt = position

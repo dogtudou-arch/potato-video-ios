@@ -7,6 +7,12 @@ extension PlaybackServices {
             previouslyEnabled: { UserDefaults.standard.object(forKey: "management_disabled") as? Bool == false },
             canUse: { await DeviceManagement.shared.canUse(force: $0) },
             openAudio: { try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback) },
+            activateAudio: {
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    return true
+                } catch { return false }
+            },
             episodes: { try await VideoAPI.episodes(for: $0) },
             localEpisodes: { video in
                 OfflineLibrary.shared.items.reversed().compactMap { row in

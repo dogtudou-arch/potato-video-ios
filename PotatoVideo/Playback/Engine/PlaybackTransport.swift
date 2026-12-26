@@ -11,7 +11,8 @@ import Combine
     private var seekTask: Task<Void, Never>?
 
     @Published private(set) var switching = false
-    var playing: Bool { wantsPlayback && !interrupted && !switching }
+    @Published private(set) var activeScene = true
+    var playing: Bool { activeScene && wantsPlayback && !interrupted && !switching }
     var failed: Bool { player?.status == .failed || player?.currentItem?.status == .failed }
 
     func open(_ url: URL, at position: Double) {
@@ -28,14 +29,14 @@ import Combine
         if position > 0 && position.isFinite {
             seek(to: position, coalesce: false)
         } else {
-            next.play()
+            if playing { next.play() }
         }
     }
 
     func play() {
         interrupted = false
         wantsPlayback = true
-        if !switching && pendingTarget == nil { player?.play() }
+        if playing && pendingTarget == nil { player?.play() }
     }
 
     func pause() {
@@ -54,15 +55,26 @@ import Combine
         return true
     }
 
+    // Keep user intent separate from iOS pausing the player. Seek and
+    // source-switch completions must not restart playback in the background.
+    func setActive(_ active: Bool) {
+        activeScene = active
+        if !active {
+            nextBuffer.reset()
+            player?.pause()
+        }
+    }
+
     func beginInterruption() {
         nextBuffer.reset()
         interrupted = true
+        player?.pause()
     }
 
     func endInterruption(shouldResume: Bool) {
         guard interrupted else { return }
         interrupted = false
-        if !shouldResume { wantsPlayback = false }
+        if !shouldResume { pause() }
         if playing && pendingTarget == nil { player?.play() }
     }
 

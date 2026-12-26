@@ -10,9 +10,12 @@ extension PlaybackSession {
     }
 
     func retryStream(manual: Bool) {
-        guard localURL == nil, !queue.localOnly, !transport.switching, !transport.interrupted,
+        guard localURL == nil, !queue.localOnly, !transport.switching,
               !episode.url.isFileURL, activeScene, manual || playing else { return }
-        if manual { resetStreamState() }
+        if manual {
+            guard activateAudio() else { return }
+            resetStreamState()
+        }
         let position = pendingTarget ?? currentTime
         guard position.isFinite, position >= 0 else { return }
         if didPlay { services.save(video, episode, position, duration) }
@@ -75,7 +78,7 @@ extension PlaybackSession {
     }
 
     func retryLocal(at position: Double) {
-        guard let localURL else { return }
+        guard let localURL, activateAudio() else { return }
         let target = duration > 0 ? min(position, max(0, duration - 1)) : position
         showLocalHelp = false
         recovery.suspend()

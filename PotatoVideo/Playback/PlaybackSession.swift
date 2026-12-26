@@ -11,7 +11,7 @@ import Combine
     private var accessTask: Task<Void, Never>?
     private var lastManagementPoll = Date.distantPast
     private var stopped = false
-    private(set) var activeScene = true
+    var activeScene: Bool { transport.activeScene }
     @Published private(set) var shouldDismiss = false
     @Published var video: Video
     @Published var queue: EpisodeQueue
@@ -51,20 +51,65 @@ import Combine
     }
 
     func setActive(_ active: Bool) {
-        activeScene = active
+        guard !stopped, activeScene != active else { return }
+        transport.setActive(active)
         recovery.suspend()
         streamRecovery.suspend()
-        if !active {
-            transport.nextBuffer.reset()
+        if active {
+            resumeAfterSuspension()
+        } else {
             pendingAutoplay = nil
+            showSpinner = false
             rememberPosition()
         }
     }
 
-    func beginInterruption() {
-        transport.beginInterruption()
+    // A suspension notification may be delivered only after returning to
+    // the foreground. It describes an earlier deactivation, not a call in progress.
+    func beginInterruption(wasSuspended: Bool = false) {
+        guard !stopped, player != nil else { return }
         streamRecovery.suspend()
         recovery.suspend()
+        if wasSuspended {
+            resumeAfterSuspension()
+            return
+        }
+        rememberPosition()
+        transport.beginInterruption()
+        showSpinner = false
+        presentation.keepVisible()
+    }
+
+    func endInterruption(shouldResume: Bool) {
+        guard !stopped, transport.interrupted else { return }
+        let canResume = shouldResume && (!activeScene || !transport.wantsPlayback || activateAudio())
+        transport.endInterruption(shouldResume: canResume)
+        if playing { scheduleHide() }
+    }
+
+    private func resumeAfterSuspension() {
+        guard let player, activeScene else { return }
+        guard !transport.interrupted else {
+            presentation.keepVisible()
+            return
+        }
+        guard transport.wantsPlayback, !transport.failed, activateAudio() else { return }
+        // Keep the same AVPlayerItem, including its loaded ranges and any pending seek.
+        if player.timeControlStatus != .playing { transport.play() }
+        scheduleHide()
+    }
+
+    func activateAudio() -> Bool {
+        guard activeScene, !stopped, player != nil else { return false }
+        guard services.activateAudio() else {
+            if !transport.interrupted { transport.pause() }
+            showSpinner = false
+            presentation.keepVisible()
+            presentation.flash("音频暂不可用，请稍后点播放", duration: 2_000_000_000)
+            return false
+        }
+        presentation.clearHint()
+        return true
     }
 
     func requestDismissal() {

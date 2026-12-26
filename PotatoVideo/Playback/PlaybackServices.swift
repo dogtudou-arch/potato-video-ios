@@ -7,6 +7,7 @@ import Foundation
     let previouslyEnabled: @MainActor () -> Bool
     let canUse: @MainActor (_ force: Bool) async -> Bool
     let openAudio: @MainActor () -> Void
+    let activateAudio: @MainActor () -> Bool
     let episodes: @MainActor (Video) async throws -> [Episode]
     let localEpisodes: @MainActor (Video) -> [Episode]
     let file: @MainActor (Video, Episode) -> URL?

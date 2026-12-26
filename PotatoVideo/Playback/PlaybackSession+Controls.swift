@@ -45,8 +45,8 @@ extension PlaybackSession {
     }
 
     func togglePlayback() {
-        guard player != nil, !transport.switching, !seeking,
-              !presentation.pickingSource, presentation.panel == nil, !transport.interrupted else { return }
+        guard activeScene, player != nil, !transport.switching, !seeking,
+              !presentation.pickingSource, presentation.panel == nil else { return }
         pendingAutoplay = nil
         if localURL == nil && (showStreamHelp || transport.failed) {
             retryStream(manual: true)
@@ -59,7 +59,11 @@ extension PlaybackSession {
             presentation.keepVisible()
             return
         } else {
+            // iOS may never send an interruption-ended event. An explicit
+            // play request can reclaim audio and clear the stale flag in play().
+            guard activateAudio() else { return }
             recovery.suspend()
+            streamRecovery.suspend()
             if duration > 0 && currentTime >= duration - 0.15 { seek(to: 0) }
             transport.play()
         }
