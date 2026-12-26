@@ -40,7 +40,28 @@ struct DownloadIndexTests {
             return path
         }
         let complete = try package("ready", complete: "YES")
-        _ = try package("partial", complete: "NO")
+        let fragmentDir = try package("partial", complete: "NO")
+        let oldDir = try package("old", complete: "NO")
+        func add(_ name: String, in path: String, bytes: Int) throws {
+            let stream = root.appendingPathComponent(path + "/test")
+            try fm.createDirectory(at: stream, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: bytes).write(to: stream.appendingPathComponent(name))
+        }
+        try add("a.frag", in: fragmentDir, bytes: 4)
+        try add("b.frag", in: fragmentDir, bytes: 7)
+        try add("boot.xml", in: fragmentDir, bytes: 36)
+        try add("previous.frag", in: oldDir, bytes: 28)
+        try fm.createSymbolicLink(at: root.appendingPathComponent(fragmentDir + "/test/link.frag"),
+                                 withDestinationURL: root.appendingPathComponent(oldDir + "/test/previous.frag"))
+        func bytes(_ path: String, since start: Date = .distantPast) -> Int64? {
+            media.transferSamples(for: [playlist], since: [playlist: start], knownPaths: [playlist: path])[playlist]?.bytes
+        }
+        precondition(bytes(fragmentDir) == 11 && bytes(oldDir) == 28 && bytes(complete) == nil)
+        precondition(bytes(fragmentDir, since: Date().addingTimeInterval(60)) == nil)
+        let newest = media.transferSamples(for: [playlist], since: [:], knownPaths: [:])[playlist]?.bytes
+        precondition(newest == 28 || newest == 11 || newest == nil) // creation dates can tie
+        precondition(media.transferSamples(for: ["unrelated"], since: [:], knownPaths: [:]).isEmpty)
+        print("HLS samples passed: correct package, partial fragments, old attempts, symlinks")
         precondition(media.completedPackages()[playlist] == [complete])
         precondition(media.file("Library/../" + complete) == nil)
         precondition(media.relative(root.appendingPathComponent("tmp/sample.mp4")) == nil)
@@ -68,6 +89,7 @@ struct DownloadIndexTests {
 
         let ready = try package("episode-1", complete: "YES")
         checkProgress(index, video: video)
+        checkQueue(index, video: video)
         checkStates(index, video: video, episode: episode, path: ready)
 
         // Noncontiguous selection: one HLS download, one partial transfer
@@ -140,7 +162,8 @@ struct DownloadIndexTests {
         precondition(!download.recordTransfer(0.002, at: at(62)))
         precondition(download.recordTransfer(0.01, at: at(63)))
         precondition(download.status(at: at(63)) == "下载中 1%")
-        precondition(download.recordTransfer(0.009, at: at(68)) && download.progress == 0.01)
+        precondition(!download.recordTransfer(0.009, at: at(68)) && download.progress == 0.01)
+        precondition(!download.recordTransfer(0.01, at: at(69)) && download.lastActivity == at(63))
         precondition(download.isStalled(at: at(128)) && download.error == nil)
         precondition(index.retryCandidates(ids: [download.id], from: [download]).isEmpty)
         precondition(download.recordTransfer(1.1, at: at(129)))
@@ -174,6 +197,56 @@ struct DownloadIndexTests {
         download.path = "Library/completed.movpkg"
         precondition(!download.isStalled(at: at(200)) && download.status(at: at(200)) == "已下载")
         print("Download activity passed: first bytes, unknown length, progress throttling, stall and recovery")
+    }
+
+    private static func checkQueue(_ index: DownloadIndex, video: Video) {
+        let start = Date(timeIntervalSinceReferenceDate: 2000)
+        func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        var a = row(video, "1")
+        var b = row(video, "2")
+        var c = SavedEpisode.queued(video: video, episode: row(video, "3").episode)
+        let d = SavedEpisode.queued(video: video, episode: row(video, "4").episode)
+        a.lastActivity = start
+        b.lastActivity = start
+        c.queuePosition = 1
+        let available: Set<String> = [a.id, b.id]
+        func plan(_ now: Date, priority: String? = nil) -> TransferPlan {
+            TransferPlan([d,c,b,a], available: available, now: now, preferred: priority)
+        }
+        precondition(plan(at(1)).running == [a.id,b.id])
+        precondition(plan(at(1)).waiting == [c.id,d.id])
+        precondition(plan(at(1), priority: d.id).running == [d.id,a.id])
+        precondition(!c.isStalled(at: at(500)) && c.status(at: at(500)).contains("排队"))
+        precondition(!c.recordTransfer(nil, bytes: 900, at: at(1)))
+        precondition(a.recordTransfer(nil, bytes: 3_000_000, at: at(58)))
+        precondition(!a.recordTransfer(nil, bytes: 3_000_000, at: at(70)))
+        precondition(a.lastActivity == at(58))
+        precondition(plan(at(70)).running == [a.id,c.id])
+        precondition(plan(at(70)).waiting == [d.id,b.id])
+        precondition(plan(at(150)).running == [c.id,d.id])
+        index.save([d,c,b,a])
+        let restored = index.load()
+        precondition(restored[1].queued && restored[1].awaitingStart == true)
+        precondition(restored[3].downloadedBytes == 3_000_000)
+        precondition(index.retryCandidates(ids: [d.id,c.id], from: restored).isEmpty)
+        a.path = "ready"
+        b.error = "failed"
+        precondition(plan(at(59)).running == [c.id,d.id])
+        precondition(plan(at(59)).waiting.isEmpty)
+
+        var rate = TransferRate()
+        rate.sample(100_000_000, at: start)
+        precondition(rate.bytesPerSecond(at: start) == nil)
+        rate.sample(103_000_000, at: at(3))
+        precondition(rate.bytesPerSecond(at: at(4)) == 1_000_000)
+        precondition(TransferRate.label(1_000_000) == "1.0 MB/s" && TransferRate.label(600_000) == "600 KB/s")
+        precondition(rate.bytesPerSecond(at: at(19)) == nil)
+        rate.sample(103_000_000, at: at(19))
+        rate.sample(103_000_000, at: at(22))
+        precondition(rate.bytesPerSecond(at: at(22)) == 0)
+        rate.sample(4_000, at: at(25))
+        precondition(rate.bytesPerSecond(at: at(26)) == nil)
+        print("Transfer queue passed: two slots, priority, turnover, persisted queue, speed baselines")
     }
 
     private static func checkStates(_ index: DownloadIndex, video: Video, episode: Episode, path: String) {

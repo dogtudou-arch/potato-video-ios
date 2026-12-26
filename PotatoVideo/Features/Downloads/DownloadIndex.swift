@@ -12,18 +12,59 @@ struct SavedEpisode: Identifiable, Codable {
     var progress: Double = 0
     var lastActivity: Date?
     var receivedData: Bool?
+    var downloadedBytes: Int64?
+    var queuePosition: Int?
+    var awaitingStart: Bool?
+    var startedAt: Date?
+
+    static func queued(video: Video, episode: Episode) -> Self {
+        SavedEpisode(video: video, episode: episode, queuePosition: Int.max, awaitingStart: true)
+    }
+
+    var pending: Bool { path == nil && error == nil && verifyOnly != true }
+    var queued: Bool { pending && queuePosition != nil }
+
+    func secondsWithoutData(at now: Date) -> Int {
+        guard let lastActivity else { return 0 }
+        return max(0, Int(now.timeIntervalSince(lastActivity)))
+    }
+
+    func detail(at now: Date) -> String? {
+        guard pending else { return nil }
+        var fields = [String]()
+        if let bytes = downloadedBytes, bytes > 0 {
+            let value = bytes < 1_000_000
+                ? String(format: "%.1f KB", Double(bytes) / 1_000)
+                : String(format: "%.1f MB", Double(bytes) / 1_000_000)
+            fields.append("已下载 " + value)
+        }
+        if !queued {
+            let elapsed = secondsWithoutData(at: now)
+            if elapsed >= 15 {
+                fields.append("\(elapsed) 秒未收到新数据")
+            } else if receivedData == true {
+                fields.append("刚刚有进度")
+            } else {
+                fields.append(downloadedBytes != nil ? "正在恢复下载" : "正在连接片源")
+            }
+        }
+        return fields.isEmpty ? nil : fields.joined(separator: " · ")
+    }
 
     var status: String { status(at: Date()) }
 
     func isStalled(at now: Date) -> Bool {
-        guard path == nil, error == nil, verifyOnly != true, let lastActivity else { return false }
-        return now.timeIntervalSince(lastActivity) >= 60
+        pending && !queued && secondsWithoutData(at: now) >= 60
     }
 
     func status(at now: Date) -> String {
         if path != nil { return "已下载" }
         if let error { return error }
         if verifyOnly == true { return "待核验" }
+        if let queuePosition {
+            let place = queuePosition == Int.max ? "排队中" : "排队中 · 第 \(queuePosition) 位"
+            return progress >= 0.01 ? "\(place) · \(Self.percent(progress))%" : place
+        }
         let stalled = isStalled(at: now)
         if progress > 0 {
             let percent = progress < 0.01 ? "<1%" : "\(Self.percent(progress))%"
@@ -39,14 +80,20 @@ struct SavedEpisode: Identifiable, Codable {
 
     // A positive transfer can arrive before AVFoundation knows the total.
     // Report it immediately, then throttle updates without losing liveness.
-    mutating func recordTransfer(_ fraction: Double?, at now: Date) -> Bool {
-        guard path == nil, error == nil, verifyOnly != true else { return false }
-        if let fraction, !fraction.isFinite || fraction <= 0 { return false }
-        let next = max(progress, min(fraction ?? 0, 0.99))
-        if receivedData == true, let lastActivity, now.timeIntervalSince(lastActivity) < 5,
-           (progress > 0 || next == 0), Self.percent(next) == Self.percent(progress) { return false }
+    mutating func recordTransfer(_ fraction: Double?, bytes: Int64? = nil, at now: Date) -> Bool {
+        guard pending, awaitingStart != true else { return false }
+        let positive = fraction.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let next = max(progress, min(positive ?? 0, 0.99))
+        let count = bytes ?? 0
+        let grew = count > (downloadedBytes ?? 0)
+        // A poll, repeated callback or a smaller restored sample is not new traffic.
+        guard grew || next > progress || (fraction == nil && bytes == nil) else { return false }
+        if receivedData == true, let lastActivity, now.timeIntervalSince(lastActivity) < 2,
+           (progress > 0 || next == 0), Self.percent(next) == Self.percent(progress),
+           !grew || (fraction != nil && downloadedBytes != nil) { return false }
+        if grew { downloadedBytes = count }
         progress = next
-        lastActivity = now
+        lastActivity = max(lastActivity ?? now, now)
         receivedData = true
         return true
     }
@@ -63,6 +110,64 @@ struct SavedEpisode: Identifiable, Codable {
     }
 
     var file: URL? { LocalMedia.shared.file(path) }
+}
+
+// A baseline is per running task. Never count existing files, resuming a
+// suspended transfer, or the time in the background as instantaneous speed.
+struct TransferRate {
+    private var samples: [(Date, Int64)] = []
+
+    mutating func sample(_ bytes: Int64, at now: Date) {
+        guard bytes >= 0 else { return }
+        if let previous = samples.last {
+            if bytes < previous.1 || now.timeIntervalSince(previous.0) > 20 || now < previous.0 {
+                samples.removeAll()
+            } else if now.timeIntervalSince(previous.0) < 1 { return }
+        }
+        samples.append((now, bytes))
+        samples.removeAll { now.timeIntervalSince($0.0) > 15 }
+    }
+
+    func bytesPerSecond(at now: Date) -> Double? {
+        guard let first = samples.first, let last = samples.last,
+              now.timeIntervalSince(last.0) < 15 else { return nil }
+        let elapsed = last.0.timeIntervalSince(first.0)
+        guard elapsed >= 2 else { return nil }
+        return Double(last.1 - first.1) / elapsed
+    }
+
+    static func label(_ rate: Double) -> String {
+        if rate <= 0 { return "0 KB/s" }
+        if rate < 1_000 { return "<1 KB/s" }
+        if rate < 1_000_000 { return String(format: "%.0f KB/s", rate / 1_000) }
+        return String(format: "%.1f MB/s", rate / 1_000_000)
+    }
+}
+
+// Rows are stored newest first. Keep the two live transfers, then take the
+// oldest waiting item. A stalled slot rotates to the back without cancellation.
+struct TransferPlan {
+    let running: [String]
+    let waiting: [String]
+
+    init(_ rows: [SavedEpisode], available: Set<String>, now: Date, preferred: String? = nil) {
+        let eligible = rows.reversed().filter { $0.pending && (available.contains($0.id) || $0.awaitingStart == true) }
+        let active = eligible.filter { !$0.queued }.sorted {
+            let left = $0.receivedData == true ? $0.lastActivity : nil
+            let right = $1.receivedData == true ? $1.lastActivity : nil
+            return (left ?? .distantPast) > (right ?? .distantPast)
+        }
+        let waitingRows = eligible.filter(\.queued).sorted { ($0.queuePosition ?? 0) < ($1.queuePosition ?? 0) }
+        let live = active.filter { !$0.isStalled(at: now) }
+        let delayed = active.filter { $0.isStalled(at: now) }
+        var order = (live + waitingRows + delayed).map(\.id)
+        if let preferred, let index = order.firstIndex(of: preferred) {
+            order.remove(at: index)
+            order.insert(preferred, at: 0)
+        }
+        running = Array(order.prefix(2))
+        waiting = Array(order.dropFirst(2))
+    }
 }
 
 // Episode identity is shared with favourites. Keep the original file and task
